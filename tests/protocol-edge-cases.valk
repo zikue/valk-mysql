@@ -1,0 +1,449 @@
+use mysql
+use valk.net
+use valk.fs
+use valk.io
+
+#if OS != "win"
+union MockErr { eof }
+
+fn mock_read_n(peer: net.TcpConnection, buf: ByteBuffer, count: uint) bool {
+    let scratch = [u8]{ 0 x 512 }
+    while buf.length < count {
+        let want = count - buf.length
+        if want > 512 : want = 512
+        let n = peer.read(scratch.view(0, want)) ! return false
+        if n == 0 : return false
+        buf.write(scratch.view(0, n))
+    }
+    return true
+}
+
+fn mock_read_packet(peer: net.TcpConnection) (u8, ByteBuffer) !MockErr {
+    let hdr = ByteBuffer.new(4)
+    if !mock_read_n(peer, hdr, 4) : throw .eof
+    let plen : uint = hdr[0].to(uint) | (hdr[1].to(uint) << 8) | (hdr[2].to(uint) << 16)
+    let seq = hdr[3]
+    let payload = ByteBuffer.new(plen)
+    if plen > 0 && !mock_read_n(peer, payload, plen) : throw .eof
+    return (seq, payload)
+}
+
+fn mock_greeting(caps_lo: u16, caps_hi: u16, plugin: String, scramble2: String) ByteBuffer {
+    let g = ByteBuffer.new()
+    g.write_byte(10)
+    g.write("8.0.40-mock")
+    g.write_byte(0)
+    g.write_u32_le(77)
+    g.write("12345678")
+    g.write_byte(0)
+    g.write_u16_le(caps_lo)
+    g.write_byte(45)
+    g.write_u16_le(2)
+    g.write_u16_le(caps_hi)
+    g.write_byte((8 + scramble2.length + 1).to(u8))
+    g.fill(0, 10)
+    g.write(scramble2)
+    g.write_byte(0)
+    g.write(plugin)
+    g.write_byte(0)
+    return g
+}
+
+fn mock_ok_packet() ByteBuffer {
+    let ok = ByteBuffer.new()
+    ok.write_byte(0x00)
+    ok.write_byte(0x00)
+    ok.write_byte(0x00)
+    ok.write_u16_le(2)
+    ok.write_u16_le(0)
+    return ok
+}
+
+fn mock_col_def(name: String, col_type: u8, charset: u16 (45)) ByteBuffer {
+    let c = ByteBuffer.new()
+    // catalog, schema, table, org_table
+    c.write_byte(3) c.write("def")
+    c.write_byte(0)
+    c.write_byte(0)
+    c.write_byte(0)
+    // name
+    c.write_byte(name.length.to(u8)) c.write(name)
+    // org_name
+    c.write_byte(0)
+    // fixed len
+    c.write_byte(0x0c)
+    c.write_u16_le(charset)
+    c.write_u32_le(255)
+    c.write_byte(col_type)
+    c.write_u16_le(0) // flags
+    c.write_byte(0) // decimals
+    c.write_u16_le(0) // filler
+    return c
+}
+
+test "Mock protocol: immediate ERR greeting, empty password, and caching_sha2_password over Unix" {
+    let dir = fs.create_temp_dir("valk-mysql-proto-") ! { assert(false) return }
+    defer fs.delete_all(dir) _
+    let sock_path = fs.add(dir, "mock.sock")
+    let srv = net.unix_server(sock_path, true) ! { assert(false) return }
+    defer srv.close() _
+
+    // 1. Immediate ERR_Packet (0xFF) instead of greeting (e.g., 1040 Too many connections)
+    let t_err = co fn() bool {
+        let peer = srv.accept(2000) ! return false
+        defer peer.close() _
+        let err = ByteBuffer.new()
+        err.write_byte(0xFF)
+        err.write_u16_le(1040)
+        err.write("#08004Too many connections")
+        return mysql_send_packet(peer, 0, err)
+    }()
+
+    let got_code : uint = 0
+    let got_state = ""
+    let got_msg = ""
+    mysql.connect_unix(sock_path, "alice", "secret", null) ! {
+        got_code = E.error_code
+        got_state = E.sqlstate
+        got_msg = E.message
+    }
+    assert(await t_err)
+    assert(got_code == 1040)
+    assert(got_state == "08004")
+    assert(got_msg == "Too many connections")
+
+    // 2. Empty password sends 0-byte auth response
+    let t_empty = co fn() uint {
+        let peer = srv.accept(2000) ! return 999
+        defer peer.close() _
+        // CLIENT_MYSQL(1) | PROTOCOL_41(512) | SECURE_CONNECTION(32768) | PLUGIN_AUTH(1<<19) | LENENC_CLIENT_DATA(1<<21)
+        let g = mock_greeting(0x8201, 0x0028, "mysql_native_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return 999
+        let _, pkt = mock_read_packet(peer) ! return 999
+        let r = ByteReader.new(pkt)
+        r.skip(4 + 4 + 1 + 23)
+        let _ = r.read_cstring() // user
+        let auth_len = r.read_byte().to(uint)
+        mysql_send_packet(peer, 2, mock_ok_packet())
+        return auth_len
+    }()
+
+    let c_empty = mysql.connect_unix(sock_path, "nopass", "", null) ! { println(E.message) assert(false) return }
+    c_empty.close()
+    assert((await t_empty) == 0)
+
+    // 3. caching_sha2_password plaintext fallback over Unix socket
+    let t_unix_sha2 = co fn() String {
+        let peer = srv.accept(2000) ! return ""
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0028, "caching_sha2_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return ""
+        let _, _ = mock_read_packet(peer) ! return ""
+        // Request full auth (0x01 0x04)
+        let more = ByteBuffer.new()
+        more.write_byte(0x01)
+        more.write_byte(0x04)
+        if !mysql_send_packet(peer, 2, more) : return ""
+        // Client over Unix socket should send plaintext password + NUL (not 0x02 RSA request)
+        let _, pw_pkt = mock_read_packet(peer) ! return ""
+        let r = ByteReader.new(pw_pkt)
+        let got_pw = r.read_cstring()
+        mysql_send_packet(peer, 4, mock_ok_packet())
+        return got_pw
+    }()
+
+    let c_sha2 = mysql.connect_unix(sock_path, "alice", "my-unix-pw", null) ! { println(E.message) assert(false) return }
+    c_sha2.close()
+    assert((await t_unix_sha2) == "my-unix-pw")
+}
+
+test "Mock protocol: non-DEPRECATE_EOF server, max_packet_size DoS limit, and truncated packets" {
+    let dir = fs.create_temp_dir("valk-mysql-proto2-") ! { assert(false) return }
+    defer fs.delete_all(dir) _
+    let sock_path = fs.add(dir, "mock2.sock")
+    let srv = net.unix_server(sock_path, true) ! { assert(false) return }
+    defer srv.close() _
+
+    // 1. Server WITHOUT CLIENT_DEPRECATE_EOF (bit 24 = 0x0100 in caps_hi is 0)
+    let t_old_eof = co fn() bool {
+        let peer = srv.accept(2000) ! return false
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0028, "mysql_native_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return false
+        let _, _ = mock_read_packet(peer) ! return false
+        if !mysql_send_packet(peer, 2, mock_ok_packet()) : return false
+
+        // Receive COM_QUERY
+        let _, _ = mock_read_packet(peer) ! return false
+        // 1 column
+        let cc = ByteBuffer.new() cc.write_byte(1)
+        if !mysql_send_packet(peer, 1, cc) : return false
+        // Column def (VARCHAR = 253)
+        if !mysql_send_packet(peer, 2, mock_col_def("msg", 253)) : return false
+        // Intermediate old EOF packet (5 bytes: 0xFE, warnings=0, status=2)
+        let eof = ByteBuffer.new()
+        eof.write_byte(0xFE) eof.write_u16_le(0) eof.write_u16_le(2)
+        if !mysql_send_packet(peer, 3, eof) : return false
+        // Row: "legacy"
+        let row = ByteBuffer.new()
+        row.write_byte(6) row.write("legacy")
+        if !mysql_send_packet(peer, 4, row) : return false
+        // Final old EOF packet
+        if !mysql_send_packet(peer, 5, eof) : return false
+        return true
+    }()
+
+    let con = mysql.connect_unix(sock_path, "u", "", null) ! { println(E.message) assert(false) return }
+    con.query("SELECT 'legacy' AS msg") ! { println(E.message) assert(false) return }
+    let v = con.fetch_scalar() ! { println(E.message) assert(false) return }
+    assert(isset(v) && v.to_string() == "legacy")
+    con.close()
+    assert(await t_old_eof)
+
+    // 2. max_packet_size DoS limit
+    let t_dos = co fn() bool {
+        let peer = srv.accept(2000) ! return false
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0128, "mysql_native_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return false
+        let _, _ = mock_read_packet(peer) ! return false
+        if !mysql_send_packet(peer, 2, mock_ok_packet()) : return false
+        let _, _ = mock_read_packet(peer) ! return false
+        // Advertise a 2MB packet header when client max_packet_size is 1024
+        let fake_hdr = ByteBuffer.new(4)
+        fake_hdr.write_little_endian(2 * 1024 * 1024, 3)
+        fake_hdr.write_byte(1)
+        io.write_all(peer, fake_hdr) ! return true
+        return true
+    }()
+
+    let c_dos = mysql.connect_options(mysql.ConnectOptions {
+        host: sock_path
+        user: "u"
+        password: ""
+        ssl: mysql.SslOptions { mode: mysql.SslMode.disable }
+        max_packet_size: 1024
+    }) ! { println(E.message) assert(false) return }
+    let dos_rejected = false
+    c_dos.query("SELECT 1") ! {
+        dos_rejected = E.message.contains("max_packet_size")
+    }
+    assert(dos_rejected)
+    c_dos.close()
+    assert(await t_dos)
+
+    // 3. Truncated row packet throws cleanly instead of returning garbage
+    let t_trunc = co fn() bool {
+        let peer = srv.accept(2000) ! return false
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0128, "mysql_native_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return false
+        let _, _ = mock_read_packet(peer) ! return false
+        if !mysql_send_packet(peer, 2, mock_ok_packet()) : return false
+        let _, _ = mock_read_packet(peer) ! return false
+        let cc = ByteBuffer.new() cc.write_byte(1)
+        if !mysql_send_packet(peer, 1, cc) : return false
+        if !mysql_send_packet(peer, 2, mock_col_def("txt", 253)) : return false
+        // Text row claims 100 bytes, but only 3 bytes follow
+        let bad_row = ByteBuffer.new()
+        bad_row.write_byte(100)
+        bad_row.write("abc")
+        if !mysql_send_packet(peer, 3, bad_row) : return false
+        return true
+    }()
+
+    let c_trunc = mysql.connect_unix(sock_path, "u", "", null) ! { println(E.message) assert(false) return }
+    c_trunc.query("SELECT 'x'") ! { println(E.message) assert(false) return }
+    let trunc_err = false
+    let m : Map[mysql.Value] = .{}
+    c_trunc.fetch_row(m) ! {
+        trunc_err = E.message.contains("Truncated")
+    }
+    assert(trunc_err)
+    c_trunc.close()
+    assert(await t_trunc)
+}
+
+test "Mock protocol: multi-packet (>16MB) reassembly and 0xFE first-column text row" {
+    let dir = fs.create_temp_dir("valk-mysql-proto3-") ! { assert(false) return }
+    defer fs.delete_all(dir) _
+    let sock_path = fs.add(dir, "mock3.sock")
+    let srv = net.unix_server(sock_path, true) ! { assert(false) return }
+    defer srv.close() _
+
+    let payload_len : uint = 16777216 // 16 MiB (uses 0xFE 8-byte lenenc prefix AND spans 2 MySQL frames!)
+
+    let t_big = co fn() bool {
+        let peer = srv.accept(2000) ! return false
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0128, "mysql_native_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return false
+        let _, _ = mock_read_packet(peer) ! return false
+        if !mysql_send_packet(peer, 2, mock_ok_packet()) : return false
+        let _, _ = mock_read_packet(peer) ! return false
+
+        // 1 LONGTEXT column
+        let cc = ByteBuffer.new() cc.write_byte(1)
+        if !mysql_send_packet(peer, 1, cc) : return false
+        if !mysql_send_packet(peer, 2, mock_col_def("big", 251)) : return false
+
+        // Row payload: 9-byte lenenc header (0xFE + 8-byte LE 16777216) + 16777216 'Z' bytes = 16777225 bytes
+        // Frame 1 (seq 3): 0xFFFFFF bytes (9 header + 16777206 'Z')
+        // Frame 2 (seq 4): 10 bytes (10 'Z')
+        let f1_hdr = ByteBuffer.new(13)
+        f1_hdr.write_little_endian(0xFFFFFF, 3)
+        f1_hdr.write_byte(3)
+        f1_hdr.write_byte(0xFE)
+        f1_hdr.write_u64_le(payload_len.to(u64))
+        io.write_all(peer, f1_hdr) ! return false
+
+        let chunk = ByteBuffer.new(65536)
+        chunk.fill('Z', 65536)
+        let rem : uint = 0xFFFFFF - 9
+        while rem > 0 {
+            let n = rem > 65536 ? 65536 : rem
+            io.write_all(peer, chunk.view(0, n)) ! return false
+            rem -= n
+        }
+
+        // Frame 2 (seq 4): remaining 10 'Z' bytes
+        let f2 = ByteBuffer.new(14)
+        f2.write_little_endian(10, 3)
+        f2.write_byte(4)
+        f2.fill('Z', 10)
+        io.write_all(peer, f2) ! return false
+
+        // OK-EOF packet (seq 5)
+        let eof = ByteBuffer.new()
+        eof.write_byte(0xFE) eof.write_byte(0) eof.write_byte(0) eof.write_u16_le(2) eof.write_u16_le(0)
+        if !mysql_send_packet(peer, 5, eof) : return false
+        return true
+    }()
+
+    let con = mysql.connect_options(mysql.ConnectOptions {
+        host: sock_path
+        user: "u"
+        password: ""
+        ssl: mysql.SslOptions { mode: mysql.SslMode.disable }
+        max_packet_size: 32 * 1024 * 1024
+    }) ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.query("SELECT big") ! { println(E.message) assert(false) return }
+    let rv = con.fetch_row_view() ! { println(E.message) assert(false) return }
+    assert(isset(rv))
+    if isset(rv) {
+        let bytes = rv.get_bytes(0) ! { println(E.message) assert(false) return }
+        assert(bytes.length == payload_len)
+        assert((bytes.get(0) !? 0) == 'Z')
+        assert((bytes.get(payload_len - 1) !? 0) == 'Z')
+    }
+    let done = con.fetch_row_view() ! { assert(false) return }
+    assert(!isset(done))
+    assert(await t_big)
+}
+
+test "Mock protocol: sha256_password RSA OAEP, empty scramble guard, and multi-packet >16MB send" {
+    let test_pem = "-----BEGIN PUBLIC KEY-----\n"
+        + "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlsYHuwq0W4kWYjHrxih0\n"
+        + "cUIkFr8PN7j9xEIR17MaVTeevJMhjzSfRfaKfuOm5ZvBF1qOsc40Li2Dw5OMBIiD\n"
+        + "2SJDS/ccttXrsX6wD/GrwGnQy0SiYLizD5sEhYYKuiUJRPM9PytJHWlR7kUnWF65\n"
+        + "lQLz81Qr51PYT6hHwb7bvQW7BonqUDaYSJawpRni2r8BehRYTcA+vnMu3Gz0kYaA\n"
+        + "J+xu3iF4hLZCT8e7sbkRzmw0PUDuZiBb8CdNSW33W/93g/hlZufMvLTTS4zF+AM5\n"
+        + "+IwiNfhcae3Nr7NWpZqhIDEVUQcgRbBr8Hakp6HWuHmXPvGdtxkyZ0jJAi2U6s7F\n"
+        + "+wIDAQAB\n"
+        + "-----END PUBLIC KEY-----\n"
+
+    // 1. sha256_password over plain TCP with RSA OAEP encryption
+    let tcp_srv = net.tcp_server("127.0.0.1", 0) ! { assert(false) return }
+    defer tcp_srv.close() _
+    let addr = tcp_srv.local_address() ! { assert(false) return }
+    let port = addr.port.to(u32)
+
+    let t_rsa = co fn() uint {
+        let peer = tcp_srv.accept(2000) ! return 0
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0128, "sha256_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return 0
+        let _, _ = mock_read_packet(peer) ! return 0
+        // Reply with 0x01 + PEM public key
+        let pk = ByteBuffer.new()
+        pk.write_byte(0x01)
+        pk.write(test_pem)
+        if !mysql_send_packet(peer, 2, pk) : return 0
+        // Client should send 256-byte RSA-2048 OAEP ciphertext
+        let _, enc = mock_read_packet(peer) ! return 0
+        mysql_send_packet(peer, 4, mock_ok_packet())
+        return enc.length
+    }()
+
+    let c_rsa = mysql.connect("127.0.0.1", "alice", "topsecret", null, port, mysql.SslMode.disable) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    c_rsa.close()
+    assert((await t_rsa) == 256)
+
+    // 2. Empty scramble guard (no divide-by-zero crash)
+    let t_empty_salt = co fn() bool {
+        let peer = tcp_srv.accept(2000) ! return false
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0128, "mysql_native_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return false
+        let _, _ = mock_read_packet(peer) ! return false
+        // Send AuthSwitchRequest to sha256_password with EMPTY salt
+        let sw = ByteBuffer.new()
+        sw.write_byte(0xFE)
+        sw.write("sha256_password")
+        sw.write_byte(0)
+        // empty salt
+        sw.write_byte(0)
+        if !mysql_send_packet(peer, 2, sw) : return false
+        let _, _ = mock_read_packet(peer) ! return false
+        let pk = ByteBuffer.new()
+        pk.write_byte(0x01)
+        pk.write(test_pem)
+        mysql_send_packet(peer, 4, pk)
+        return true
+    }()
+
+    let empty_salt_err = false
+    mysql.connect("127.0.0.1", "alice", "topsecret", null, port, mysql.SslMode.disable) ! {
+        empty_salt_err = E is .handshake
+    }
+    assert(empty_salt_err)
+    assert(await t_empty_salt)
+
+    // 3. Multi-packet (>16MB) SEND framing
+    let dir = fs.create_temp_dir("valk-mysql-sendbig-") ! { assert(false) return }
+    defer fs.delete_all(dir) _
+    let sock_path = fs.add(dir, "sendbig.sock")
+    let srv = net.unix_server(sock_path, true) ! { assert(false) return }
+    defer srv.close() _
+
+    let t_send = co fn() String {
+        let peer = srv.accept(2000) ! return ""
+        defer peer.close() _
+        let g = mock_greeting(0x8201, 0x0128, "mysql_native_password", "abcdefghijkl")
+        if !mysql_send_packet(peer, 0, g) : return ""
+        let _, _ = mock_read_packet(peer) ! return ""
+        if !mysql_send_packet(peer, 2, mock_ok_packet()) : return ""
+
+        // Read Frame 1 (must be 0xFFFFFF bytes, seq 0)
+        let s1, p1 = mock_read_packet(peer) ! return ""
+        // Read Frame 2 (remainder, seq 1)
+        let s2, p2 = mock_read_packet(peer) ! return ""
+        mysql_send_packet(peer, 2, mock_ok_packet())
+        return "%{s1}:%{p1.length}:%{s2}:%{p2.length}"
+    }()
+
+    let c_send = mysql.connect_unix(sock_path, "u", "", null) ! { println(E.message) assert(false) return }
+    defer c_send.close()
+    // Build a query whose COM_QUERY payload (1 + q.length) is 0xFFFFFF + 100 bytes
+    let qbuf = ByteBuffer.new(0xFFFFFF + 100)
+    qbuf.fill('A', 0xFFFFFF + 99)
+    c_send.exec(qbuf.to_string()) ! { println(E.message) assert(false) return }
+    assert((await t_send) == "0:16777215:1:100")
+}
+#end

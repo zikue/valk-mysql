@@ -1,0 +1,133 @@
+use mysql
+
+test "SQL placeholder parser handles quotes, comments, ANSI_QUOTES, and empty arrays" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    // Single quotes, doubled quotes, escaped quotes, backticks, and all SQL comments stay untouched
+    con.query("SELECT ':a' AS s1, 'it''s :b and ?' AS s2, 'esc\\':c' AS s3, :val AS v -- :ignored\n/* :also_ignored ? */ # :hash_ignored", .{ "val" => "hello" }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    let row = con.fetch_one() ! { println(E.message) assert(false) return }
+    assert(isset(row))
+    if isset(row) {
+        assert((row["s1"] ?? mysql.Value.null()).to_string() == ":a")
+        assert((row["s2"] ?? mysql.Value.null()).to_string() == "it's :b and ?")
+        assert((row["s3"] ?? mysql.Value.null()).to_string() == "esc':c")
+        assert((row["v"] ?? mysql.Value.null()).to_string() == "hello")
+    }
+
+    // Prepared statement placeholder parser with doubled quotes and comments
+    let stmt = con.prepare("SELECT 'it''s :nope' AS a, :x AS b -- :nope2\n/* :nope3 */") ! { println(E.message) assert(false) return }
+    defer stmt.close()
+    stmt.query(.{ "x" => 99 }) ! { println(E.message) assert(false) return }
+    let r2 = con.fetch_one() ! { assert(false) return }
+    assert(isset(r2))
+    if isset(r2) {
+        assert((r2["a"] ?? mysql.Value.null()).to_string() == "it's :nope")
+        assert((r2["b"] ?? mysql.Value.null()).to_int() == 99)
+    }
+
+    // ANSI_QUOTES mode: inlined strings must use single quotes so MySQL doesn't treat them as identifiers
+    con.exec("SET SESSION sql_mode = 'ANSI_QUOTES'") ! { println(E.message) assert(false) return }
+    con.query("SELECT :greeting AS g", .{ "greeting" => "hello_ansi" }) ! { println(E.message) assert(false) return }
+    let g = con.fetch_scalar() ! { println(E.message) assert(false) return }
+    assert(isset(g))
+    if isset(g) : assert(g.to_string() == "hello_ansi")
+
+    // Empty array bind must throw cleanly (not emit invalid `IN ()`) and leave binds cleared
+    let empty_err = false
+    let empty_ids = Array[uint]{}
+    con.query("SELECT 1 WHERE 1 IN (:ids)", .{ "ids" => empty_ids }) ! {
+        empty_err = true
+    }
+    assert(empty_err)
+
+    // Missing named bind error must clear staged binds & leave connection healthy
+    let missing_err = false
+    con.bind("extra", "should_be_cleared")
+    con.query("SELECT :missing") ! {
+        missing_err = true
+    }
+    assert(missing_err)
+
+    // Connection must still be clean and usable with no leftover binds or partial sender bytes
+    con.query("SELECT 123 AS ok") ! { println(E.message) assert(false) return }
+    let ok = con.fetch_scalar() ! { assert(false) return }
+    assert(isset(ok))
+    if isset(ok) : assert(ok.to_int() == 123)
+}
+
+test "Prepared statement cache aliasing fix and LRU cap" {
+    let con = mysql.connect_options(mysql.ConnectOptions {
+        host: "127.0.0.1"
+        port: 3306
+        user: "test"
+        password: "root"
+        max_cached_statements: 2
+    }) ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    // Execute the exact same parameterized query twice with NULL (forces prepared-statement cache path)
+    // Previously `this.column_names = stmt.column_names` aliased and wiped cached names on stop_query()!
+    let round = 0
+    while round++ < 3 {
+        con.query("SELECT :a AS first_col, :b AS second_col", .{ "a" => null, "b" => "it's" }) ! {
+            println(E.message)
+            assert(false)
+            return
+        }
+        let row = con.fetch_one() ! { println(E.message) assert(false) return }
+        assert(isset(row))
+        if isset(row) {
+            assert((row["first_col"] ?? mysql.Value.of_int(1)).is_null())
+            assert((row["second_col"] ?? mysql.Value.null()).to_string() == "it's")
+        }
+    }
+
+    // Run 5 distinct cached queries with max_cached_statements = 2 (exercises LRU eviction)
+    let i = 1
+    while i <= 5 {
+        con.query("SELECT :v AS col_" + i, .{ "v" => null }) ! { println(E.message) assert(false) return }
+        let row = con.fetch_one() ! { assert(false) return }
+        assert(isset(row))
+        if isset(row) {
+            assert((row["col_" + i] ?? mysql.Value.of_int(1)).is_null())
+        }
+        i++
+    }
+}
+
+test "Closed connection rejects all operations cleanly" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    con.close()
+    assert(con.closed)
+    assert(!con.ping())
+
+    let err_query = false
+    con.query("SELECT 1") ! { err_query = true }
+    assert(err_query)
+
+    let err_fetch = false
+    let row : Map[mysql.Value] = .{}
+    con.fetch_row(row) ! { err_fetch = true }
+    assert(err_fetch)
+
+    let err_view = false
+    con.fetch_row_view() ! { err_view = true }
+    assert(err_view)
+
+    let err_prep = false
+    con.prepare("SELECT 1") ! { err_prep = true }
+    assert(err_prep)
+
+    let err_db = false
+    con.select_db("valk_mysql_tests") ! { err_db = true }
+    assert(err_db)
+
+    let err_reset = false
+    con.reset_connection() ! { err_reset = true }
+    assert(err_reset)
+}

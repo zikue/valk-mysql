@@ -25,6 +25,25 @@ test "Value conversions" {
     assert(mysql.convert("{\"a\":1}").to_json().encode() == "{\"a\":1}")
     let value: json.Value = json.new_int(7)
     assert(value.to_mysql_value().to_string() == "7")
+
+    // Unsigned 64-bit integer and binary bytes values
+    let big_u : uint = 18446744073709551615
+    let vu = mysql.Value.of_uint(big_u)
+    assert(vu.is_uint())
+    assert(vu.to_uint() == big_u)
+    assert((vu.to_uint_or_null() ?? 0) == big_u)
+    assert(vu.to_string() == "18446744073709551615")
+
+    let raw : [u8 x 4] = { 0x00, 0x41, 0x00, 0xFF }
+    let vb = mysql.Value.bytes(&raw)
+    assert(vb.is_bytes())
+    assert(vb.to_bytes().length == 4)
+    assert((vb.to_bytes().get(0) !? 1) == 0x00)
+    assert((vb.to_bytes().get(1) !? 0) == 0x41)
+    assert((vb.to_bytes().get(3) !? 0) == 0xFF)
+    assert(isset(vb.to_bytes_or_null()))
+    assert(!isset(mysql.Value.null().to_bytes_or_null()))
+    assert(!isset(mysql.Value.null().to_uint_or_null()))
 }
 
 test "Error fields and string conversion" {

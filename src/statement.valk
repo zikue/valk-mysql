@@ -1,9 +1,16 @@
+
+use valk.io
+
 /// A statement prepared once on the server and run as often as needed, made by
-/// `Connection.prepare`.
+/// `Connection.prepare` (named `:name` placeholders) or `Connection.prepare_positional`
+/// (positional `?` placeholders).
 ///
-/// Its values go in by name, as with `Connection.query`, and its rows are read with the fetch
-/// methods of the connection. `close` releases it on the server; closing the connection
-/// releases them all.
+/// For maximum throughput, reuse typed bind slots (`bind_int`, `bind_string`, `bind_bytes`,
+/// `query_bound`, `run_bound`) or positional slices (`query_args`, `run_args`) alongside
+/// `Connection.fetch_row_view()`. For convenience, use `query(.{ "name" => value })` and
+/// `run(.{ "name" => value })`.
+///
+/// `close` releases the statement on the server; closing the connection releases them all.
 ///
 /// ```valk
 /// let insert = con.prepare("INSERT INTO users (name, age) VALUES (:name, :age)") ! panic("%{E.message}")
@@ -17,13 +24,144 @@
     ~+ sql: String
     con: Connection
     id: uint
-    param_count: uint
-    // Per `?`, the name its value is taken from
+    pcount: uint
+    // Per `?`, the name its value is taken from (empty when created via `prepare_positional`)
     names: Array[String]
+    // Reusable typed parameter slots for zero-alloc `bind_*` + `query_bound` / `run_bound`
+    bound_values: Array[Value]
+    // Tracks which parameter indices received chunks via `COM_STMT_SEND_LONG_DATA`
+    long_data_sent: Array[bool]
+    /// Whether this statement has been closed.
     ~ closed: bool (false)
 
+    /// Number of parameter placeholders (`?` or `:name`) expected by this statement.
+    + get param_count: uint {
+        return this.pcount
+    }
+
+    /// Resets all reusable bind slots to `NULL` and clears any pending long-data flags.
+    + fn reset_binds() {
+        each this.bound_values as slot {
+            slot.type = TYPE.null
+            slot.int_value = 0
+            slot.uint_value = 0
+            slot.float_value = 0
+            slot.string_value = ""
+        }
+        let i : uint = 0
+        while i < this.long_data_sent.length {
+            this.long_data_sent.set(i, false) _
+            i++
+        }
+    }
+
+    fn slot_at(index: uint) Value !Error {
+        if this.closed || this.con.closed : throw .error("The statement is closed", 0, "")
+        if index >= this.pcount : throw .error("Parameter index %{index} out of bounds (param_count: %{this.pcount})", 0, "")
+        return this.bound_values.get(index) ! throw .error("Parameter index out of bounds", 0, "")
+    }
+
+    /// Sets parameter `index` (0-based) to `NULL` in place without allocating.
+    + fn bind_null(index: uint) !Error {
+        let slot = this.slot_at(index) !>
+        slot.type = TYPE.null
+        slot.string_value = ""
+        this.long_data_sent.set(index, false) _
+    }
+
+    /// Sets parameter `index` (0-based) to a signed 64-bit integer in place without allocating.
+    + fn bind_int(index: uint, value: int) !Error {
+        let slot = this.slot_at(index) !>
+        slot.type = TYPE.int
+        slot.int_value = value
+        slot.string_value = ""
+        this.long_data_sent.set(index, false) _
+    }
+
+    /// Sets parameter `index` (0-based) to an unsigned 64-bit integer in place without allocating.
+    + fn bind_uint(index: uint, value: uint) !Error {
+        let slot = this.slot_at(index) !>
+        slot.type = TYPE.uint
+        slot.uint_value = value
+        slot.string_value = ""
+        this.long_data_sent.set(index, false) _
+    }
+
+    /// Sets parameter `index` (0-based) to a 64-bit float in place without allocating.
+    + fn bind_float(index: uint, value: float) !Error {
+        let slot = this.slot_at(index) !>
+        slot.type = TYPE.float
+        slot.float_value = value
+        slot.string_value = ""
+        this.long_data_sent.set(index, false) _
+    }
+
+    /// Sets parameter `index` (0-based) to a boolean (`1` or `0`) in place without allocating.
+    + fn bind_bool(index: uint, value: bool) !Error {
+        this.bind_int(index, value ? 1 : 0) !>
+    }
+
+    /// Sets parameter `index` (0-based) to a text string in place.
+    + fn bind_string(index: uint, value: String) !Error {
+        let slot = this.slot_at(index) !>
+        slot.type = TYPE.string
+        slot.string_value = value
+        this.long_data_sent.set(index, false) _
+    }
+
+    /// Sets parameter `index` (0-based) to binary bytes (`BLOB`).
+    + fn bind_bytes(index: uint, value: local &[u8]) !Error {
+        let slot = this.slot_at(index) !>
+        slot.type = TYPE.bytes
+        slot.string_value = value.to_string()
+        this.long_data_sent.set(index, false) _
+    }
+
+    /// Streams one chunk of bytes for parameter `param_index` using `COM_STMT_SEND_LONG_DATA`
+    /// (`0x18`). May be called repeatedly before `query_bound` / `run_bound` (or `query_args` /
+    /// `run_args`) so multi-megabyte BLOB/TEXT values do not need to be buffered in full.
+    + fn send_long_data_chunk(param_index: uint, data: local &[u8]) !Error {
+        if this.closed || this.con.closed : throw .error("The statement is closed", 0, "")
+        if param_index >= this.pcount : throw .error("Parameter index %{param_index} out of bounds (param_count: %{this.pcount})", 0, "")
+        let con = this.con
+        if con.in_progress : con.stop_query()
+
+        let s = con.sender
+        s.clear()
+        con.seqid = 0
+        s.write_byte(COM_STMT_SEND_LONG_DATA)
+        s.write_u32_le(this.id.to(u32))
+        s.write_u16_le(param_index.to(u16))
+        if data.length > 0 : s.write(data)
+        con.send() !>
+        this.long_data_sent.set(param_index, true) _
+    }
+
+    /// Streams all bytes from `reader` into parameter `param_index` via `COM_STMT_SEND_LONG_DATA`
+    /// in chunks of `chunk_size` bytes (default 64 KiB) and returns the total bytes sent.
+    + fn send_long_data(param_index: uint, reader: io.Reader, chunk_size: uint (65536)) uint !Error {
+        if this.closed || this.con.closed : throw .error("The statement is closed", 0, "")
+        if param_index >= this.pcount : throw .error("Parameter index %{param_index} out of bounds (param_count: %{this.pcount})", 0, "")
+        let size = chunk_size == 0 ? 65536 : chunk_size
+        let buf = ByteBuffer.new(size)
+        buf.resize(size)
+        let slice = buf.view(0, size)
+        let total : uint = 0
+        while true {
+            let n = reader.read(slice) ! throw .error("Failed to read from stream for send_long_data", 0, "")
+            if n == 0 : break
+            this.send_long_data_chunk(param_index, slice.view(0, n)) !>
+            total += n
+        }
+        // Ensure the param is marked as long data even for a 0-byte stream
+        if total == 0 {
+            this.send_long_data_chunk(param_index, "") !>
+        }
+        return total
+    }
+
     /// Runs the statement with `values` bound to its `:name` placeholders. Rows, if any, are
-    /// read with `fetch_row` or `fetch_all` of the connection.
+    /// read with `fetch_row`, `fetch_row_view`, or `fetch_all` of the connection.
     ///
     /// Every placeholder needs a value; a name without one throws.
     + fn query(values: ?Map[?Value] (null)) !Error {
@@ -39,6 +177,44 @@
         return con.affected_rows
     }
 
+    /// High-performance fast path: runs the statement with positional `args` in placeholder
+    /// order, avoiding `Map[?Value]` allocation and name lookups.
+    + fn query_args(args: local &[Value]) !Error {
+        this.con.query_prepared_args(this, args) !>
+    }
+
+    /// High-performance fast path: runs the statement with positional `args` and returns how
+    /// many rows it changed.
+    + fn run_args(args: local &[Value]) uint !Error {
+        let con = this.con
+        con.query_prepared_args(this, args) !>
+        con.stop_query()
+        return con.affected_rows
+    }
+
+    /// Zero-allocation fast path: runs the statement using the values currently stored in the
+    /// statement's reusable bind slots (`bind_int`, `bind_string`, `bind_bytes`, `send_long_data`, ...).
+    + fn query_bound() !Error {
+        this.con.query_prepared_bound(this) !>
+    }
+
+    /// Zero-allocation fast path: runs the statement using the reusable bind slots and returns
+    /// how many rows it changed.
+    + fn run_bound() uint !Error {
+        let con = this.con
+        con.query_prepared_bound(this) !>
+        con.stop_query()
+        return con.affected_rows
+    }
+
+    fn clear_long_data_flags() {
+        let i : uint = 0
+        while i < this.long_data_sent.length {
+            this.long_data_sent.set(i, false) _
+            i++
+        }
+    }
+
     /// Releases the statement on the server. Running it afterwards throws.
     + fn close() {
         if this.closed : return
@@ -47,10 +223,26 @@
         if con.closed : return
         if con.in_progress : con.stop_query()
         // COM_STMT_CLOSE, which has no answer
-        con.seqid = 0
-        con.sender.write_byte(0x19)
-        con.sender.write_u32_le(this.id.to(u32))
-        con.send() _
+        con.send_stmt_close(this.id)
+    }
+}
+
+fn new_statement(sql: String, con: Connection, id: uint, param_count: uint, names: Array[String]) Statement {
+    let slots = Array[Value].new(param_count)
+    let long_flags = Array[bool].new(param_count)
+    let i : uint = 0
+    while i++ < param_count {
+        slots.append(Value.null())
+        long_flags.append(false)
+    }
+    return Statement {
+        sql: sql
+        con: con
+        id: id
+        pcount: param_count
+        names: names
+        bound_values: slots
+        long_data_sent: long_flags
     }
 }
 
@@ -59,7 +251,7 @@ extend Connection {
     ///
     /// The server parses the SQL once, here; running the statement only sends its values, and
     /// its rows come back in the binary protocol. Values go in by name, `:name`; a name used
-    /// twice takes the same value.
+    /// twice takes the same value. For raw positional `?` placeholders, use `prepare_positional`.
     ///
     /// ```valk
     /// let find = con.prepare("SELECT * FROM users WHERE id = :id") ! panic("%{E.message}")
@@ -71,31 +263,47 @@ extend Connection {
         if this.closed : throw .error("The connection is closed", 0, "")
         if this.in_progress : this.stop_query()
         this.query_serial++
+        this.row_serial++
         let names = Array[String]{}
         let text = name_placeholders(sql, names)
         if this.debug : println("Prepare: " + text)
         this.prepare_on_server(text) !>
-        let statement = Statement {
-            sql: sql
-            con: this
-            id: this.statement_id
-            param_count: this.param_count
-            names: names
-        }
-        if statement.param_count != names.length {
+        let statement = new_statement(sql, this, this.statement_id, this.param_count, names)
+        if statement.pcount != names.length {
             statement.close()
-            throw .error("A prepared statement takes its values by name: use :name instead of ?", 0, "")
+            throw .error("A prepared statement takes its values by name: use :name instead of ? (or use prepare_positional)", 0, "")
         }
         return statement
     }
 
-    // Binds `values` to a prepared statement and runs it
+    /// Prepares a statement on the server using MySQL's native positional `?` placeholders.
+    ///
+    /// Execute with `Statement.query_args` / `run_args` or the zero-allocation slot methods
+    /// (`bind_int`, `bind_string`, `bind_bytes`, `query_bound`, `run_bound`).
+    + fn prepare_positional(sql: String) Statement !Error {
+        if this.closed : throw .error("The connection is closed", 0, "")
+        if this.in_progress : this.stop_query()
+        this.query_serial++
+        this.row_serial++
+        if this.debug : println("Prepare positional: " + sql)
+        this.prepare_on_server(sql) !>
+        return new_statement(sql, this, this.statement_id, this.param_count, Array[String]{})
+    }
+
+    // Binds named `values` to a prepared statement and runs it
     fn query_prepared(statement: Statement, values: ?Map[?Value]) !Error {
         if statement.closed || this.closed : throw .error("The statement is closed", 0, "")
+        if statement.pcount > 0 && statement.names.length == 0 {
+            throw .error("This statement was prepared with positional '?' placeholders; use query_args/run_args or bind_* + query_bound/run_bound", 0, "")
+        }
         if this.in_progress : this.stop_query()
         let binds = this.final_binds
         binds.clear()
-        each statement.names as name {
+        each statement.names as name, idx {
+            if statement.long_data_sent.get(idx) !? false {
+                binds.append(Value.null())
+                continue
+            }
             let given = values ?! throw .error("No value for the placeholder ':" + name + "'", 0, "")
             let value = given.get(name) ! throw .error("No value for the placeholder ':" + name + "'", 0, "")
             if !isset(value) {
@@ -105,18 +313,69 @@ extend Connection {
             if value.type == TYPE.array : throw .error("A list cannot be bound to the placeholder ':" + name + "' of a prepared statement", 0, "")
             binds.append(value)
         }
+        this.exec_prepared_internal(statement) !>
+    }
+
+    // Binds positional `args` slice to a prepared statement and runs it
+    fn query_prepared_args(statement: Statement, args: local &[Value]) !Error {
+        if statement.closed || this.closed : throw .error("The statement is closed", 0, "")
+        if args.length != statement.pcount {
+            throw .error("Expected %{statement.pcount} arguments, got %{args.length}", 0, "")
+        }
+        if this.in_progress : this.stop_query()
+        let binds = this.final_binds
+        binds.clear()
+        let i : uint = 0
+        while i < args.length {
+            let v = args.get(i) ! throw .error("Missing argument", 0, "")
+            if v.type == TYPE.array : throw .error("A list cannot be bound to a prepared statement parameter", 0, "")
+            binds.append(v)
+            i++
+        }
+        this.exec_prepared_internal(statement) !>
+    }
+
+    // Runs a prepared statement using its pre-allocated `bound_values` slots (zero alloc)
+    fn query_prepared_bound(statement: Statement) !Error {
+        if statement.closed || this.closed : throw .error("The statement is closed", 0, "")
+        if this.in_progress : this.stop_query()
+        let binds = this.final_binds
+        binds.clear()
+        each statement.bound_values as v {
+            binds.append(v)
+        }
+        this.exec_prepared_internal(statement) !>
+    }
+
+    fn exec_prepared_internal(statement: Statement) !Error {
         this.in_progress = true
         this.query_serial++
+        this.row_serial++
         this.is_statement = true
         if this.debug : println("Run prepared: " + statement.sql)
-        this.send_execute(statement.id, statement.param_count) !>
+        this.send_execute(statement.id, statement.pcount, statement.long_data_sent) ! {
+            statement.clear_long_data_flags()
+            this.in_progress = false
+            this.is_statement = false
+            this.final_binds.clear()
+            throw E
+        }
+        statement.clear_long_data_flags()
         this.fetching = true
-        this.check_result_set() !>
+        this.more_results = false
+        this.check_result_set() ! {
+            this.in_progress = false
+            this.fetching = false
+            this.more_results = false
+            this.is_statement = false
+            throw E
+        }
     }
 }
 
 // Turns the `:name` placeholders of `query` into `?` and adds their names to `names` in order.
-// Quoted text and comments are left alone.
+// Single/double-quoted text (including doubled quotes), backtick identifiers, and SQL comments
+// (`#`, `-- `, `/* ... */`) are left alone.
 fn name_placeholders(query: String, names: Array[String]) String {
     if !query.contains_byte(':') : return query
     let out = ByteBuffer.new(query.length)
@@ -133,11 +392,17 @@ fn name_placeholders(query: String, names: Array[String]) String {
                     out.write_byte(query[i++])
                     continue
                 }
-                if qch == ch : break
+                if qch == ch {
+                    if i < len && query[i] == ch {
+                        out.write_byte(query[i++])
+                        continue
+                    }
+                    break
+                }
             }
             continue
         }
-        if ch == '#' || (ch == '-' && i + 1 < len && query[i] == '-' && query[i + 1] == ' ') {
+        if ch == '#' || (ch == '-' && i < len && query[i] == '-' && (i + 1 == len || is_mysql_comment_space(query[i + 1]))) {
             out.write_byte(ch)
             while i < len && query[i] != '\n' : out.write_byte(query[i++])
             continue

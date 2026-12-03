@@ -1,0 +1,299 @@
+use mysql
+
+test "Zero-copy RowView, fetch_row_values, and stale view safety" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS rv_test") ! { assert(false) return }
+    con.exec("CREATE TABLE rv_test (id int PRIMARY KEY, u bigint unsigned, score double, active tinyint(1), name varchar(50), note varchar(50))") ! { assert(false) return }
+    con.exec("INSERT INTO rv_test VALUES (1, 18446744073709551610, 9.75, 1, 'Ada', NULL), (2, 42, -1.5, 0, 'Bob', 'hi')") ! { assert(false) return }
+
+    // Text protocol RowView
+    con.query("SELECT id, u, score, active, name, note FROM rv_test ORDER BY id") ! { assert(false) return }
+    assert(con.column_names().length == 6)
+    assert(con.column_types().length == 6)
+
+    let rv1 = con.fetch_row_view() ! { assert(false) return }
+    assert(isset(rv1))
+    if isset(rv1) {
+        assert(rv1.is_valid())
+        assert(rv1.column_count == 6)
+        assert((rv1.column_name(0) ! { assert(false) return }) == "id")
+        assert((rv1.column_index("name") ! { assert(false) return }) == 4)
+        assert((rv1.get_int(0) ! { assert(false) return }) == 1)
+        assert((rv1.get_uint(1) ! { assert(false) return }) == 18446744073709551610)
+        assert((rv1.get_float(2) ! { assert(false) return }) == 9.75)
+        assert((rv1.get_bool(3) ! { assert(false) return }))
+        assert((rv1.get_bytes(4) ! { assert(false) return }).equals("Ada"))
+        assert((rv1.get_string(4) ! { assert(false) return }) == "Ada")
+        assert((rv1.is_null(5) ! { assert(false) return }))
+        assert(!isset(rv1.get_string_or_null(5) ! { assert(false) return }))
+        assert(!isset(rv1.get_int_or_null(5) ! { assert(false) return }))
+
+        // Out-of-bounds column throws safely
+        let oob = false
+        rv1.get_int(99) ! { oob = true }
+        assert(oob)
+    }
+
+    // Advancing to row 2 invalidates rv1
+    let rv2 = con.fetch_row_view() ! { assert(false) return }
+    assert(isset(rv2))
+    if isset(rv1) {
+        assert(!rv1.is_valid())
+        let stale = false
+        rv1.get_int(0) ! { stale = true }
+        assert(stale)
+    }
+    if isset(rv2) {
+        assert((rv2.get_int(0) ! { assert(false) return }) == 2)
+        assert((rv2.get_uint(1) ! { assert(false) return }) == 42)
+        assert((rv2.get_float(2) ! { assert(false) return }) == -1.5)
+        assert(!(rv2.get_bool(3) ! { assert(false) return }))
+        assert((rv2.get_string(5) ! { assert(false) return }) == "hi")
+    }
+    let rv_end = con.fetch_row_view() ! { assert(false) return }
+    assert(!isset(rv_end))
+
+    // Positional fetch_row_values
+    con.query("SELECT id, name FROM rv_test ORDER BY id") ! { assert(false) return }
+    let vals = Array[mysql.Value]{}
+    assert(con.fetch_row_values(vals) ! { assert(false) return })
+    assert(vals.length == 2)
+    assert((vals.get(0) !? mysql.Value.null()).to_int() == 1)
+    assert((vals.get(1) !? mysql.Value.null()).to_string() == "Ada")
+    assert(con.fetch_row_values(vals) ! { assert(false) return })
+    assert((vals.get(0) !? mysql.Value.null()).to_int() == 2)
+    assert(!(con.fetch_row_values(vals) ! { assert(false) return }))
+
+    con.exec("DROP TABLE rv_test") ! { assert(false) return }
+}
+
+test "Positional prepared statements, reusable bind slots, and COM_STMT_SEND_LONG_DATA" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS pos_stmt_test") ! { assert(false) return }
+    con.exec("CREATE TABLE pos_stmt_test (id int PRIMARY KEY, u bigint unsigned, f double, b longblob)") ! { assert(false) return }
+
+    // 1. Positional prepare + query_args / run_args
+    let ins = con.prepare_positional("INSERT INTO pos_stmt_test (id, u, f, b) VALUES (?, ?, ?, ?)") ! { println(E.message) assert(false) return }
+    defer ins.close()
+    assert(ins.param_count == 4)
+
+    let blob1 : [u8 x 4] = { 0xDE, 0xAD, 0x00, 0xEF }
+    let args : [mysql.Value x 4] = {
+        mysql.Value.of_int(1),
+        mysql.Value.of_uint(9999999999999999999),
+        mysql.Value.of_float(3.25),
+        mysql.Value.bytes(&blob1)
+    }
+    assert((ins.run_args(&args) ! { println(E.message) assert(false) return }) == 1)
+
+    // Wrong arg count throws
+    let wrong_count = false
+    let bad_args : [mysql.Value x 1] = { mysql.Value.of_int(1) }
+    ins.run_args(&bad_args) ! { wrong_count = true }
+    assert(wrong_count)
+
+    // 2. Reusable bind slots (zero-alloc)
+    ins.bind_int(0, 2) ! { assert(false) return }
+    ins.bind_uint(1, 18446744073709551615) ! { assert(false) return }
+    ins.bind_float(2, -0.5) ! { assert(false) return }
+    ins.bind_null(3) ! { assert(false) return }
+    assert((ins.run_bound() ! { println(E.message) assert(false) return }) == 1)
+
+    // 3. COM_STMT_SEND_LONG_DATA streaming via ByteReader (io.Reader) in multiple chunks
+    let big = ByteBuffer.new(200000)
+    let k : uint = 0
+    while k < 200000 {
+        big.write_byte((k % 251).to(u8))
+        k++
+    }
+    let big_str = big.to_string()
+    ins.reset_binds()
+    ins.bind_int(0, 3) ! { assert(false) return }
+    ins.bind_uint(1, 777) ! { assert(false) return }
+    ins.bind_float(2, 1.0) ! { assert(false) return }
+    let sent = ins.send_long_data(3, ByteReader.new(big_str), 32768) ! { println(E.message) assert(false) return }
+    assert(sent == 200000)
+    assert((ins.run_bound() ! { println(E.message) assert(false) return }) == 1)
+
+    // Verify all 3 rows via positional SELECT + RowView
+    let sel = con.prepare_positional("SELECT id, u, f, b FROM pos_stmt_test WHERE id = ?") ! { assert(false) return }
+    defer sel.close()
+
+    sel.bind_int(0, 1) ! { assert(false) return }
+    sel.query_bound() ! { assert(false) return }
+    let r1 = con.fetch_row_view() ! { assert(false) return }
+    assert(isset(r1))
+    if isset(r1) {
+        assert((r1.get_uint(1) ! { assert(false) return }) == 9999999999999999999)
+        assert((r1.get_float(2) ! { assert(false) return }) == 3.25)
+        let b = r1.get_bytes(3) ! { assert(false) return }
+        assert(b.length == 4 && (b.get(0) !? 0) == 0xDE && (b.get(2) !? 1) == 0x00 && (b.get(3) !? 0) == 0xEF)
+    }
+
+    sel.bind_int(0, 2) ! { assert(false) return }
+    sel.query_bound() ! { assert(false) return }
+    let r2 = con.fetch_row_view() ! { assert(false) return }
+    assert(isset(r2))
+    if isset(r2) {
+        assert((r2.get_uint(1) ! { assert(false) return }) == 18446744073709551615)
+        assert((r2.is_null(3) ! { assert(false) return }))
+    }
+
+    sel.bind_int(0, 3) ! { assert(false) return }
+    sel.query_bound() ! { assert(false) return }
+    let r3 = con.fetch_row_view() ! { assert(false) return }
+    assert(isset(r3))
+    if isset(r3) {
+        let b = r3.get_bytes(3) ! { assert(false) return }
+        assert(b.length == 200000)
+        assert(b.equals(big_str))
+    }
+
+    con.exec("DROP TABLE pos_stmt_test") ! { assert(false) return }
+}
+
+test "Protocol commands, metadata accessors, transactions, and multi-resultset boundaries" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    // Metadata accessors
+    assert(con.server_version.length > 0)
+    assert(con.connection_id > 0)
+    assert(!con.in_transaction)
+
+    // COM_PING
+    assert(con.ping())
+
+    // COM_INIT_DB
+    con.select_db("valk_mysql_tests") ! { println(E.message) assert(false) return }
+    con.query("SELECT DATABASE()") ! { assert(false) return }
+    let dbname = con.fetch_scalar() ! { assert(false) return }
+    assert(isset(dbname))
+    if isset(dbname) : assert(dbname.to_string() == "valk_mysql_tests")
+
+    // Transactions: begin / commit / rollback / transaction(fn)
+    con.exec("DROP TABLE IF EXISTS tx_test") ! { assert(false) return }
+    con.exec("CREATE TABLE tx_test (id int PRIMARY KEY, v varchar(20))") ! { assert(false) return }
+
+    con.begin() ! { assert(false) return }
+    assert(con.in_transaction)
+    con.exec("INSERT INTO tx_test VALUES (1, 'a')") ! { assert(false) return }
+    con.rollback() ! { assert(false) return }
+    assert(!con.in_transaction)
+
+    con.query("SELECT count(*) FROM tx_test") ! { assert(false) return }
+    let c0 = con.fetch_scalar() ! { assert(false) return }
+    assert(isset(c0) && c0.to_int() == 0)
+
+    con.transaction(fn(c: mysql.Connection) !mysql.Error {
+        assert(c.in_transaction)
+        c.exec("INSERT INTO tx_test VALUES (1, 'committed')") !>
+    }) ! { println(E.message) assert(false) return }
+    assert(!con.in_transaction)
+
+    // Rollback inside transaction(fn) on error
+    let tx_failed = false
+    con.transaction(fn(c: mysql.Connection) !mysql.Error {
+        c.exec("INSERT INTO tx_test VALUES (2, 'rolled_back')") !>
+        c.exec("INSERT INTO tx_test VALUES (1, 'duplicate_pk')") !>
+    }) ! {
+        tx_failed = E.error_code == 1062
+    }
+    assert(tx_failed)
+    assert(!con.in_transaction)
+    con.query("SELECT count(*) FROM tx_test") ! { assert(false) return }
+    let c1 = con.fetch_scalar() ! { assert(false) return }
+    assert(isset(c1) && c1.to_int() == 1)
+
+    // Multi-resultset explicit boundaries
+    con.query("SELECT 1 AS a, 'first' AS label; SELECT 10 AS x, 20 AS y UNION ALL SELECT 30, 40") ! { println(E.message) assert(false) return }
+    let rs1 = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(rs1.length == 1)
+    assert(((rs1.get(0) !? .{})["label"] ?? mysql.Value.null()).to_string() == "first")
+    assert(con.has_more_results())
+
+    assert(con.next_result() ! { println(E.message) assert(false) return })
+    let rs2 = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(rs2.length == 2)
+    assert(((rs2.get(0) !? .{})["x"] ?? mysql.Value.null()).to_int() == 10)
+    assert(((rs2.get(1) !? .{})["y"] ?? mysql.Value.null()).to_int() == 40)
+    assert(!con.has_more_results())
+    assert(!(con.next_result() ! { assert(false) return }))
+
+    // Stopping after resultset 1 without calling next_result() auto-drains on next query
+    con.query("SELECT 1 AS a; SELECT 2 AS b") ! { assert(false) return }
+    let partial = con.fetch_one() ! { assert(false) return }
+    assert(isset(partial))
+    con.query("SELECT 99 AS clean") ! { assert(false) return }
+    let clean = con.fetch_scalar() ! { assert(false) return }
+    assert(isset(clean) && clean.to_int() == 99)
+
+    // COM_RESET_CONNECTION clears session variables
+    con.exec("SET @my_session_var = 42") ! { assert(false) return }
+    con.reset_connection() ! { println(E.message) assert(false) return }
+    con.query("SELECT @my_session_var") ! { assert(false) return }
+    let after_reset = con.fetch_scalar() ! { assert(false) return }
+    assert(isset(after_reset) && after_reset.is_null())
+
+    con.select_db("valk_mysql_tests") ! { assert(false) return }
+    con.exec("DROP TABLE tx_test") ! { assert(false) return }
+}
+
+test "ConnectOptions, parse_url, connect_url, multi_statements opt-out, and found_rows" {
+    // URL parsing unit tests
+    let opts = mysql.parse_url("mysql://alice:p%40ss@127.0.0.1:3307/mydb?ssl-mode=disable&read_timeout_ms=12000&write_timeout_ms=8000&connect_timeout_ms=3000&charset=utf8mb4_unicode_ci&multi_statements=false&found_rows=true&max_packet_size=1048576&max_cached_statements=32") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(opts.host == "127.0.0.1")
+    assert(opts.port == 3307)
+    assert(opts.user == "alice")
+    assert(opts.password == "p@ss")
+    assert((opts.db ?? "") == "mydb")
+    assert(opts.ssl.mode == mysql.SslMode.disable)
+    assert(opts.connect_timeout_ms == 3000)
+    assert(opts.read_timeout_ms == 12000)
+    assert(opts.write_timeout_ms == 8000)
+    assert(opts.charset == 224)
+    assert(!opts.multi_statements)
+    assert(opts.found_rows)
+    assert(opts.max_packet_size == 1048576)
+    assert(opts.max_cached_statements == 32)
+
+    let bad_scheme = false
+    mysql.parse_url("postgres://localhost/db") ! { bad_scheme = E is .connect }
+    assert(bad_scheme)
+
+    // connect_url against local server with multi_statements=false and found_rows=true
+    let con = mysql.connect_url("mysql://test:root@127.0.0.1:3306/?ssl-mode=disable&multi_statements=false&found_rows=true&read_timeout_ms=15000") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    defer con.close()
+    con.set_read_timeout(10000)
+    con.set_write_timeout(10000)
+    con.set_timeouts(20000, 20000)
+
+    // With multi_statements=false, server must reject stacked queries (SQLi defense-in-depth)
+    let stacked_rejected = false
+    con.query("SELECT 1; SELECT 2") ! {
+        stacked_rejected = E.error_code == 1064
+    }
+    assert(stacked_rejected)
+
+    // With found_rows=true, updating a row to the same value still reports affected_rows == 1
+    con.exec("CREATE DATABASE IF NOT EXISTS valk_mysql_tests") ! { assert(false) return }
+    con.select_db("valk_mysql_tests") ! { assert(false) return }
+    con.exec("DROP TABLE IF EXISTS found_rows_test") ! { assert(false) return }
+    con.exec("CREATE TABLE found_rows_test (id int PRIMARY KEY, v int)") ! { assert(false) return }
+    con.exec("INSERT INTO found_rows_test VALUES (1, 10)") ! { assert(false) return }
+    let matched = con.exec("UPDATE found_rows_test SET v = 10 WHERE id = 1") ! { assert(false) return }
+    assert(matched == 1)
+    con.exec("DROP TABLE found_rows_test") ! { assert(false) return }
+}

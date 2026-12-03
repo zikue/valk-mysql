@@ -1,0 +1,188 @@
+
+use valk.url
+
+/// Default maximum accepted MySQL packet payload size (64 MiB).
+value DEFAULT_MAX_PACKET_SIZE (64 * 1024 * 1024)
+/// Default maximum number of automatically cached server-side prepared statements per connection.
+value DEFAULT_MAX_CACHED_STATEMENTS (128)
+/// Default TCP/Unix connect timeout in milliseconds.
+value DEFAULT_CONNECT_TIMEOUT_MS (5000)
+/// Default socket read timeout in milliseconds.
+value DEFAULT_READ_TIMEOUT_MS (30000)
+/// Default socket write timeout in milliseconds.
+value DEFAULT_WRITE_TIMEOUT_MS (30000)
+/// Default MySQL character set / collation id (`45` = `utf8mb4_general_ci`).
+value DEFAULT_CHARSET (45)
+
+/// Connection settings for `connect_options` and `connect_url`.
+///
+/// ```valk
+/// let con = mysql.connect_options(mysql.ConnectOptions {
+///     host: "127.0.0.1"
+///     user: "test"
+///     password: "root"
+///     db: "app"
+///     read_timeout_ms: 15000
+///     multi_statements: false
+/// }) ! panic("%{E.message}")
+/// ```
++ class ConnectOptions {
+    /// Host name, IP address, or Unix domain socket path starting with `/`.
+    + host: String ("127.0.0.1")
+    /// TCP port (ignored for Unix domain sockets).
+    + port: u32 (3306)
+    /// MySQL account username.
+    + user: String ("")
+    /// MySQL account password.
+    + password: String ("")
+    /// Optional default database (schema) to select during handshake.
+    + db: ?String (null)
+    /// TLS settings.
+    + ssl: SslOptions (SslOptions {})
+    /// Timeout in milliseconds for establishing the socket and TLS handshake; 0 waits without limit.
+    + connect_timeout_ms: uint (DEFAULT_CONNECT_TIMEOUT_MS)
+    /// Timeout in milliseconds for socket reads; 0 waits without limit.
+    + read_timeout_ms: uint (DEFAULT_READ_TIMEOUT_MS)
+    /// Timeout in milliseconds for socket writes; 0 waits without limit.
+    + write_timeout_ms: uint (DEFAULT_WRITE_TIMEOUT_MS)
+    /// MySQL client collation id sent during handshake (default `45` = `utf8mb4_general_ci`).
+    + charset: u8 (DEFAULT_CHARSET)
+    /// Whether to request `CLIENT_MULTI_STATEMENTS` (disable for SQL-injection defense-in-depth).
+    + multi_statements: bool (true)
+    /// Whether to request `CLIENT_FOUND_ROWS` (report matched rows instead of changed rows).
+    + found_rows: bool (false)
+    /// Maximum allowed inbound MySQL packet payload size in bytes (DoS limit; 0 uses the 64 MiB default).
+    + max_packet_size: uint (DEFAULT_MAX_PACKET_SIZE)
+    /// Maximum number of prepared statements cached automatically by `Connection.query()` (0 disables caching).
+    + max_cached_statements: uint (DEFAULT_MAX_CACHED_STATEMENTS)
+}
+
+/// Maps common MySQL charset/collation names (case-insensitive) to their protocol collation id.
+///
+/// Accepts numeric ids (e.g. `"45"`, `"255"`) as well as common names (`"utf8mb4"`,
+/// `"utf8mb4_general_ci"`, `"utf8mb4_unicode_ci"`, `"utf8mb4_0900_ai_ci"`, `"utf8mb4_bin"`,
+/// `"utf8"`, `"utf8mb3"`, `"latin1"`, `"ascii"`, `"binary"`). Throws `.connect` on unknown names.
++ fn charset_id(name: String) u8 !Error {
+    let trimmed = name.trim()
+    if trimmed.length == 0 : throw .connect("Empty MySQL charset name")
+    let num = trimmed.to_uint() !? 0
+    if num > 0 && num <= 255 : return num.to(u8)
+
+    let lower = trimmed.lower()
+    if lower == "utf8mb4" || lower == "utf8mb4_general_ci" : return 45
+    if lower == "utf8mb4_bin" : return 46
+    if lower == "utf8mb4_unicode_ci" : return 224
+    if lower == "utf8mb4_0900_ai_ci" : return 255
+    if lower == "utf8" || lower == "utf8mb3" || lower == "utf8_general_ci" || lower == "utf8mb3_general_ci" : return 33
+    if lower == "utf8_unicode_ci" || lower == "utf8mb3_unicode_ci" : return 192
+    if lower == "latin1" || lower == "latin1_swedish_ci" : return 8
+    if lower == "ascii" || lower == "ascii_general_ci" : return 11
+    if lower == "binary" : return 63
+    throw .connect("Unknown MySQL charset: '" + name + "'")
+}
+
+/// Parses a MySQL connection URL (`mysql://user:pass@host:3306/db?param=value`) into `ConnectOptions`.
+///
+/// Supported query parameters:
+/// - `ssl-mode` / `ssl_mode` / `tls`: `disable`/`false`, `prefer`, `require`/`true`, `verify_full`
+/// - `ssl-ca` / `ca_file`, `ssl-cert` / `certificate_file`, `ssl-key` / `private_key_file`, `ssl-key-password` / `key_password`
+/// - `connect_timeout_ms` / `connectTimeout`, `read_timeout_ms` / `readTimeout`, `write_timeout_ms` / `writeTimeout`
+/// - `charset` (name or numeric collation id)
+/// - `multi_statements` / `multiStatements`, `found_rows` / `foundRows`
+/// - `max_packet_size`, `max_cached_statements`
+/// - `socket` (overrides `host` with a Unix domain socket path)
++ fn parse_url(dsn: String) ConnectOptions !Error {
+    let parsed = url.parse(dsn)
+    if parsed.scheme != "mysql" && parsed.scheme != "mariadb" {
+        throw .connect("Unsupported MySQL URL scheme '" + parsed.scheme + "' (expected 'mysql://')")
+    }
+
+    let host = url.decode(parsed.host)
+    // Strip IPv6 brackets if present
+    if host.length >= 2 && host[0] == '[' && host[host.length - 1] == ']' {
+        host = host.range(1, host.length - 2)
+    }
+
+    let port: u32 = 3306
+    let url_port = parsed.port
+    if isset(url_port) {
+        if url_port == 0 || url_port > 65535 : throw .connect("Invalid MySQL URL port: %{url_port}")
+        port = url_port.to(u32)
+    }
+
+    let db: ?String = null
+    if parsed.path.length > 0 {
+        let p = parsed.path
+        if p.starts_with("/") : p = p.range(1, p.length - 1)
+        if p.length > 0 : db = url.decode(p)
+    }
+
+    let opts = ConnectOptions {
+        host: host.length > 0 ? host : "127.0.0.1"
+        port: port
+        user: url.decode(parsed.user)
+        password: url.decode(parsed.password)
+        db: db
+    }
+
+    if parsed.query.length > 0 {
+        let params = url.parse_query(parsed.query)
+        each params as val, key {
+            let k = key.lower()
+            if k == "socket" {
+                if !val.starts_with("/") : throw .connect("Unix socket path must start with '/'")
+                opts.host = val
+            } else if k == "ssl-mode" || k == "ssl_mode" || k == "tls" {
+                opts.ssl.mode = parse_ssl_mode(val) !>
+            } else if k == "ssl-ca" || k == "ca_file" {
+                opts.ssl.ca_file = val
+            } else if k == "ssl-cert" || k == "certificate_file" {
+                opts.ssl.certificate_file = val
+            } else if k == "ssl-key" || k == "private_key_file" {
+                opts.ssl.private_key_file = val
+            } else if k == "ssl-key-password" || k == "key_password" {
+                opts.ssl.key_password = val
+            } else if k == "connect_timeout_ms" || k == "connecttimeout" {
+                opts.connect_timeout_ms = parse_uint_opt(key, val) !>
+            } else if k == "read_timeout_ms" || k == "readtimeout" {
+                opts.read_timeout_ms = parse_uint_opt(key, val) !>
+            } else if k == "write_timeout_ms" || k == "writetimeout" {
+                opts.write_timeout_ms = parse_uint_opt(key, val) !>
+            } else if k == "charset" {
+                opts.charset = charset_id(val) !>
+            } else if k == "multi_statements" || k == "multistatements" {
+                opts.multi_statements = parse_bool_opt(key, val) !>
+            } else if k == "found_rows" || k == "foundrows" {
+                opts.found_rows = parse_bool_opt(key, val) !>
+            } else if k == "max_packet_size" {
+                opts.max_packet_size = parse_uint_opt(key, val) !>
+            } else if k == "max_cached_statements" {
+                opts.max_cached_statements = parse_uint_opt(key, val) !>
+            } else {
+                throw .connect("Unknown MySQL URL parameter: '" + key + "'")
+            }
+        }
+    }
+
+    return opts
+}
+
+fn parse_ssl_mode(val: String) SslMode !Error {
+    let lower = val.lower()
+    if lower == "disable" || lower == "disabled" || lower == "false" || lower == "0" || lower == "none" : return SslMode.disable
+    if lower == "prefer" || lower == "preferred" : return SslMode.prefer
+    if lower == "require" || lower == "required" || lower == "true" || lower == "1" || lower == "skip-verify" : return SslMode.require
+    if lower == "verify_full" || lower == "verify-full" || lower == "verify_identity" || lower == "verify-identity" : return SslMode.verify_full
+    throw .connect("Invalid ssl-mode value: '" + val + "'")
+}
+
+fn parse_uint_opt(key: String, val: String) uint !Error {
+    return val.to_uint() ! throw .connect("Invalid numeric value for '" + key + "': '" + val + "'")
+}
+
+fn parse_bool_opt(key: String, val: String) bool !Error {
+    let lower = val.lower()
+    if lower == "true" || lower == "1" || lower == "yes" || lower == "on" : return true
+    if lower == "false" || lower == "0" || lower == "no" || lower == "off" : return false
+    throw .connect("Invalid boolean value for '" + key + "': '" + val + "'")
+}

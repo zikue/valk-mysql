@@ -2,45 +2,75 @@
 extend Connection {
     binds: Array[Value] (.{})
     named_binds: Map[Value] (.{})
-    bind_data: ByteBuffer (.new())
     final_binds: Array[Value] (.{})
     disable_inline_binds: bool (false)
 
+    /// Binds a named parameter (`:name`) for the next `Connection.query` call.
     + fn bind(name: String, value: $T) {
         this.named_binds.set(name, convert(value))
     }
+
+    /// Appends a positional parameter (`?`) for the next `Connection.query` call.
     + fn bindv(value: $T) {
         this.binds.append(convert(value))
     }
 
+    /// Rewrites `:name` and `?` placeholders in `query` using the currently bound values,
+    /// leaving single-quoted strings, double-quoted strings, backtick identifiers, and SQL
+    /// comments (`#`, `-- `, `/* ... */`) untouched.
     + fn replace_named_params(query: String) String !Error {
         let r = this.querybuf
         r.clear()
-        let str_mode = false
-        let ignore_next = false
+        this.final_binds.clear()
         let binds = this.binds
         let bindi : uint = 0
-        this.disable_inline_binds = query.contains(";")
+        // Disable parameter inlining when the SQL contains an unquoted statement separator
+        this.disable_inline_binds = has_unquoted_semicolon(query)
 
+        let len = query.length
         let i: uint = 0
-        while i < query.length {
+        while i < len {
             let ch = query[i++]
-            if str_mode {
+            // Quoted strings ('...', "...") and backtick identifiers (`...`)
+            if ch == '\'' || ch == '"' || ch == '`' {
                 r.write_byte(ch)
-                if ignore_next {
-                    ignore_next = false
-                    continue
+                while i < len {
+                    let qch = query[i++]
+                    r.write_byte(qch)
+                    if qch == '\\' && ch != '`' && i < len {
+                        r.write_byte(query[i++])
+                        continue
+                    }
+                    if qch == ch {
+                        // SQL doubled quote ('', "", ``) stays inside the literal/identifier
+                        if i < len && query[i] == ch {
+                            r.write_byte(query[i++])
+                            continue
+                        }
+                        break
+                    }
                 }
-                if ch == '\\' : ignore_next = true
-                else if ch == '"' : str_mode = false
+                continue
+            }
+            // Line comments: `#...` or `-- ...` (MySQL requires whitespace/control/EOF after `--`)
+            if ch == '#' || (ch == '-' && i < len && query[i] == '-' && (i + 1 == len || is_mysql_comment_space(query[i + 1]))) {
+                r.write_byte(ch)
+                while i < len && query[i] != '\n' : r.write_byte(query[i++])
+                continue
+            }
+            // Block comments: `/* ... */`
+            if ch == '/' && i < len && query[i] == '*' {
+                let close = query.index_of("*/", i + 1) !? len
+                let end = close + 2 > len ? len : close + 2
+                r.write(query.view(i - 1, end - (i - 1)))
+                i = end
                 continue
             }
             if ch == ':' {
                 let start = i
-                let nch = start < query.length ? query[start] : 0
-                if nch.is_alpha() || nch == '_' {
+                if start < len && (query[start].is_alpha() || query[start] == '_') {
                     let end = start
-                    while end + 1 < query.length {
+                    while end + 1 < len {
                         let nch = query[end + 1]
                         if nch.is_alpha_numeric() || nch == '_' {
                             end++
@@ -48,31 +78,39 @@ extend Connection {
                         }
                         break
                     }
-                    let len = end - start + 1
-                    let name = query.range(start, len)
+                    let name_len = end - start + 1
+                    let name = query.range(start, name_len)
                     let bindv = this.named_binds.get(name) ! throw .error("Cannot find named binding: '" + name + "'", 0, "")
-                    if isset(bindv) {
-                        if bindv.type == TYPE.array {
-                            let items = bindv.array_items
-                            if isset(items) {
-                                each items as val, i {
-                                    if i > 0 : r.write_byte(',')
-                                    this.insert_bind_value(r, val)
-                                }
-                            }
-                        } else {
-                            this.insert_bind_value(r, bindv)
+                    if bindv.type == TYPE.array {
+                        let items = bindv.array_items
+                        if !isset(items) || items.length == 0 {
+                            throw .error("Cannot bind an empty array to ':" + name + "'", 0, "")
                         }
+                        each items as val, idx {
+                            if idx > 0 : r.write_byte(',')
+                            this.insert_bind_value(r, val)
+                        }
+                    } else {
+                        this.insert_bind_value(r, bindv)
                     }
-                    i += len
+                    i += name_len
                     continue
                 }
             } else if ch == '?' {
                 let val = binds.get(bindi++) ! throw .error("You have more '?' tokens than the amount of binded values", 0, "")
-                this.insert_bind_value(r, val)
+                if val.type == TYPE.array {
+                    let items = val.array_items
+                    if !isset(items) || items.length == 0 {
+                        throw .error("Cannot bind an empty array to '?'", 0, "")
+                    }
+                    each items as item, idx {
+                        if idx > 0 : r.write_byte(',')
+                        this.insert_bind_value(r, item)
+                    }
+                } else {
+                    this.insert_bind_value(r, val)
+                }
                 continue
-            } else if ch == '"' {
-                str_mode = true
             }
             r.write_byte(ch)
         }
@@ -81,10 +119,12 @@ extend Connection {
     }
 
     fn insert_bind_value(q: ByteBuffer, v: Value) {
-
-        if isset(v) && !this.disable_inline_binds {
+        if !this.disable_inline_binds {
             if v.type == TYPE.int {
                 q.write_int_ascii(v.int_value)
+                return
+            } else if v.type == TYPE.uint {
+                q.write(v.uint_value.to_base(10))
                 return
             } else if v.type == TYPE.string {
                 let valid = true
@@ -95,9 +135,10 @@ extend Connection {
                     }
                 }
                 if valid {
-                    q.write_byte('"')
+                    // Single quotes are always string literals, even under sql_mode = 'ANSI_QUOTES'
+                    q.write_byte('\'')
                     q.write(v.string_value)
-                    q.write_byte('"')
+                    q.write_byte('\'')
                     return
                 }
             }
@@ -105,4 +146,45 @@ extend Connection {
         this.final_binds.append(v)
         q.write_byte('?')
     }
+}
+
+fn is_mysql_comment_space(ch: u8) bool {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+}
+
+// Scans SQL outside quotes and comments to see whether it contains a `;` statement separator.
+fn has_unquoted_semicolon(query: String) bool {
+    let len = query.length
+    let i: uint = 0
+    while i < len {
+        let ch = query[i++]
+        if ch == '\'' || ch == '"' || ch == '`' {
+            while i < len {
+                let qch = query[i++]
+                if qch == '\\' && ch != '`' && i < len {
+                    i++
+                    continue
+                }
+                if qch == ch {
+                    if i < len && query[i] == ch {
+                        i++
+                        continue
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        if ch == '#' || (ch == '-' && i < len && query[i] == '-' && (i + 1 == len || is_mysql_comment_space(query[i + 1]))) {
+            while i < len && query[i] != '\n' : i++
+            continue
+        }
+        if ch == '/' && i < len && query[i] == '*' {
+            let close = query.index_of("*/", i + 1) !? len
+            i = close + 2 > len ? len : close + 2
+            continue
+        }
+        if ch == ';' : return true
+    }
+    return false
 }

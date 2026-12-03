@@ -14,6 +14,7 @@
     unsupported(String)
     error(String, uint, String)
 
+    /// Human-readable error message.
     + get message: String {
         return match this : String {
             .connect(msg) => msg
@@ -23,6 +24,7 @@
         }
     }
 
+    /// MySQL server error number (e.g. `1062` for duplicate key), or `0` when none applies.
     + get error_code: uint {
         return match this : uint {
             .error(_, code, _) => code
@@ -30,6 +32,7 @@
         }
     }
 
+    /// Five-character SQLSTATE code (e.g. `"23000"`), or `""` when none applies.
     + get sqlstate: String {
         return match this : String {
             .error(_, _, state) => state
@@ -37,6 +40,7 @@
         }
     }
 
+    /// Formats the error as its message string.
     + fn to_string() String $auto {
         return this.message
     }

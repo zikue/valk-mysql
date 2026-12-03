@@ -1,25 +1,58 @@
-
 use mysql
 
 fn main() {
-    let con = mysql.connect("127.0.0.1", "root", "root", "valk", 3306) ! panic("Failed to connect: %{E.message}")
+    let con = mysql.connect_options(mysql.ConnectOptions {
+        host: "127.0.0.1"
+        port: 3306
+        user: "test"
+        password: "root"
+        read_timeout_ms: 15000
+    }) ! panic("Failed to connect: %{E.message}")
+    defer con.close()
+
+    con.exec("CREATE DATABASE IF NOT EXISTS valk_mysql_tests") ! panic("Error: %{E.message}")
+    con.select_db("valk_mysql_tests") ! panic("Error: %{E.message}")
 
     // Setup table
-    con.query("CREATE TABLE IF NOT EXISTS `users` (
+    con.exec("CREATE TABLE IF NOT EXISTS `users` (
       `id` int NOT NULL AUTO_INCREMENT,
       `name` varchar(50) DEFAULT NULL,
       PRIMARY KEY (`id`)
-    )") ! { assert(false) return }
+    )") ! panic("Error: %{E.message}")
+    con.exec("TRUNCATE TABLE users") ! panic("Error: %{E.message}")
 
-    con.query("TRUNCATE TABLE users") ! { assert(false) return }
+    // 1. Simple API: named parameters and fetch_row
+    con.exec("INSERT INTO users (name) VALUES (:name)", .{ "name" => "Ada" }) ! panic("Error: %{E.message}")
+    println("Inserted id: %{con.last_inserted_id}")
 
-    //
-    con.bind("name", "example")
-    con.query("INSERT INTO users (name) VALUES (:name)") ! { assert(false) return }
+    // 2. Prepared statement with named parameters
+    let insert = con.prepare("INSERT INTO users (name) VALUES (:name)") ! panic("Error: %{E.message}")
+    defer insert.close()
+    insert.run(.{ "name" => "Grace" }) ! panic("Error: %{E.message}")
+    insert.run(.{ "name" => "Linus" }) ! panic("Error: %{E.message}")
 
-    con.bind("name", "example")
-    con.query("SELECT * FROM users WHERE name = :name") ! { assert(false) return }
-    let r = con.fetch_all() ! { assert(false) return }
+    con.query("SELECT id, name FROM users ORDER BY id") ! panic("Error: %{E.message}")
+    let row : Map[mysql.Value] = .{}
+    while con.fetch_row(row) ! panic("Error: %{E.message}") {
+        let id = (row["id"] ?? mysql.Value.null()).to_int()
+        let name = (row["name"] ?? mysql.Value.null()).to_string()
+        println("row: %{id} -> %{name}")
+    }
 
-    println("ROWS: " + r.length)
+    // 3. High-performance zero-copy API: positional statement + RowView
+    let find = con.prepare_positional("SELECT id, name FROM users WHERE id >= ? ORDER BY id") ! panic("Error: %{E.message}")
+    defer find.close()
+    find.bind_int(0, 2) ! panic("Error: %{E.message}")
+    find.query_bound() ! panic("Error: %{E.message}")
+
+    let count : uint = 0
+    while true {
+        let view = con.fetch_row_view() ! panic("Error: %{E.message}")
+        if !isset(view) : break
+        let id = view.get_int(0) ! panic("Error: %{E.message}")
+        let name = view.get_bytes(1) ! panic("Error: %{E.message}")
+        println("view: %{id} -> %{name.to_string()}")
+        count++
+    }
+    println("Matched via RowView: %{count}")
 }

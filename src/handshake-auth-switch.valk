@@ -3,21 +3,32 @@ extend Connection {
 
     fn handshake_auth_switch() bool !Error {
         let r = this.reader
-        let h = r.read_byte()
+        let h = read_byte_checked(r) !>
         if h != 0xFE {
             r.rewind(1)
             return false
         }
         // Auth plugin name
-        let auth_plugin : String = r.read_cstring()
-        // Read salt
-        let salt : String = r.read_cstring()
-        //
+        let auth_plugin = r.read_cstring()
+        // Read salt (NUL-terminated or remainder of packet)
+        let salt = ""
+        if isset(r.source.index_of_byte(0, r.pos) !? null) {
+            salt = r.read_cstring()
+        } else {
+            salt = r.read_remaining_string()
+        }
+
         this.auth_plugin = auth_plugin
         this.salt = salt
 
         this.check_auth_method() !>
-        this.write_auth_response(this.sender)
+        this.sender.clear()
+        if this.auth_plugin == "sha256_password" && this.password.length == 0 {
+            // sha256_password expects a single NUL byte for an empty password in AuthSwitchResponse
+            this.sender.write_byte(0)
+        } else {
+            this.write_auth_response(this.sender)
+        }
 
         this.send() !>
         this.recv() !>

@@ -2,28 +2,20 @@
 extend Connection {
 
     fn handshake_response() !Error {
-        // Response
         let db = this.db
         let username = this.username
-        let scaps = this.scaps
         let ccaps = this.get_caps()
-        if isset(db) : ccaps |= CAP.CLIENT_CONNECT_WITH_DB
-        //
-        let ccharset : u8 = 45 // utf8mb4_general_ci
         let auth_plugin_name = this.auth_plugin
 
-        // Write resp
         let s = this.sender
-        // sbuf.minimum_free_space(username.length + db.length + auth_plugin_name.length + auth_response.length + 1024)
-        // let sdata = sbuf.data.@cast(ptr)
-        // let send_start = sdata
+        s.clear()
 
         // Client caps
         s.write_u32_le(ccaps.to(u32))
         // Max packet size
         s.write_u32_le(0xFFFFFF)
         // Charset
-        s.write_byte(ccharset)
+        s.write_byte(this.charset)
         // Filler (0x00 bytes)
         s.fill(0x00, 23)
 
@@ -31,34 +23,42 @@ extend Connection {
         s.write(username)
         s.write_byte(0)
 
-        // Auth response (doesnt work for mariadb)
-        if scaps & CAP.CLIENT_MYSQL > 0 {
-            // Length-encoded: responses are < 251 bytes, so a single length byte prefix
-            let len_pos = s.length
-            s.write_byte(0)
-            this.write_auth_response(s)
-            s[len_pos] = (s.length - len_pos - 1).to(u8)
+        // Auth response (length-encoded when supported, 1-byte length with SECURE_CONNECTION, else NUL-terminated)
+        let auth_buf = this.packetbuf
+        auth_buf.clear()
+        defer {
+            // Wipe any plaintext/auth bytes from scratch
+            let k: uint = 0
+            while k < auth_buf.length : auth_buf[k++] = 0
+            auth_buf.clear()
+        }
+        this.write_auth_response(auth_buf)
+        if (ccaps & CAP.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) > 0 {
+            write_lenenc_int(s, auth_buf.length)
+            if auth_buf.length > 0 : s.write(auth_buf)
+        } else if (ccaps & CAP.CLIENT_SECURE_CONNECTION) > 0 {
+            if auth_buf.length > 255 : throw .handshake("Auth response too large for server without length-encoded client data")
+            s.write_byte(auth_buf.length.to(u8))
+            if auth_buf.length > 0 : s.write(auth_buf)
         } else {
-            // Always send a 0x00 byte instead because this is the only thing mariadb will accept even if the docs claim otherwise
-            // The server will respond with a auth-switch reply and if you send the auth-response there, it will work
+            if auth_buf.length > 0 : s.write(auth_buf)
             s.write_byte(0)
         }
 
-        if isset(db) && ccaps & CAP.CLIENT_CONNECT_WITH_DB > 0 {
+        if isset(db) && (ccaps & CAP.CLIENT_CONNECT_WITH_DB) > 0 {
             // DB name - null terminated string
             s.write(db)
             s.write_byte(0)
         }
-        if ccaps & CAP.CLIENT_PLUGIN_AUTH > 0 {
+        if (ccaps & CAP.CLIENT_PLUGIN_AUTH) > 0 {
             // Auth plugin - null terminated string
             s.write(auth_plugin_name)
             s.write_byte(0)
         }
-        if ccaps & CAP.CLIENT_CONNECT_ATTRS > 0 {
-            // s.write_int_encoded(0)
+        if (ccaps & CAP.CLIENT_CONNECT_ATTRS) > 0 {
             s.write_byte(0)
         }
-        if ccaps & CAP.CLIENT_ZSTD_COMPRESSION_ALGORITHM > 0 {
+        if (ccaps & CAP.CLIENT_ZSTD_COMPRESSION_ALGORITHM) > 0 {
             s.write_byte(0)
         }
 

@@ -1,35 +1,102 @@
-// MySQL length-encoded integers, built on the bounds-checked ByteBuffer/ByteReader APIs
 
-extend ByteReader {
-    + fn read_int_enc() uint {
-        let v = this.read_byte().to(uint)
-        if v <= 250 : return v
-        if v == 0xFB : return v // NULL marker
-        if v == 0xFC : return this.read_little_endian(2)
-        if v == 0xFD : return this.read_little_endian(3)
-        return this.read_little_endian(8)
+// MySQL wire-format helpers built on bounds-checked ByteBuffer/ByteReader APIs.
+
+// Ensures at least `need` unread bytes remain in `r`, throwing on truncated packets.
+fn require_bytes(r: ByteReader, need: uint) !Error {
+    if r.pos > r.source.length || need > r.source.length - r.pos {
+        throw .error("Truncated MySQL packet", 0, "")
     }
 }
 
-extend ByteBuffer {
-    + fn write_int_encoded(v: uint) uint {
-        if v <= 250 {
-            this.write_byte(v.to(u8))
-        } else if v < (1 << 16) {
-            this.write_byte(0xFC)
-            this.write_little_endian(v, 2)
-        } else if v < (1 << 24) {
-            this.write_byte(0xFD)
-            this.write_little_endian(v, 3)
-        } else {
-            this.write_byte(0xFE)
-            this.write_little_endian(v, 8)
-        }
-        return v
+fn read_byte_checked(r: ByteReader) u8 !Error {
+    require_bytes(r, 1) !>
+    return r.read_byte()
+}
+
+fn read_u16_le_checked(r: ByteReader) u16 !Error {
+    require_bytes(r, 2) !>
+    return r.read_u16_le()
+}
+
+fn read_u32_le_checked(r: ByteReader) u32 !Error {
+    require_bytes(r, 4) !>
+    return r.read_u32_le()
+}
+
+fn read_u64_le_checked(r: ByteReader) u64 !Error {
+    require_bytes(r, 8) !>
+    return r.read_u64_le()
+}
+
+fn read_string_checked(r: ByteReader, len: uint) String !Error {
+    require_bytes(r, len) !>
+    return r.read_string(len)
+}
+
+fn read_bytes_checked(r: ByteReader, len: uint) &[u8] !Error {
+    require_bytes(r, len) !>
+    let start = r.pos
+    r.pos = start + len
+    return r.source.view(start, len)
+}
+
+// Reads a MySQL length-encoded integer with bounds checking.
+fn read_lenenc_int(r: ByteReader) uint !Error {
+    let b = read_byte_checked(r) !>
+    let v = b.to(uint)
+    if v <= 250 : return v
+    if v == 0xFC {
+        require_bytes(r, 2) !>
+        return r.read_little_endian(2)
+    }
+    if v == 0xFD {
+        require_bytes(r, 3) !>
+        return r.read_little_endian(3)
+    }
+    if v == 0xFE {
+        require_bytes(r, 8) !>
+        return r.read_little_endian(8)
+    }
+    // 0xFB is only valid as a NULL marker in text rows; use read_lenenc_or_null there
+    throw .error("Invalid length-encoded integer prefix: 0xFB", 0, "")
+}
+
+// Reads a length-encoded integer or returns `null` when the single-byte NULL marker `0xFB` appears.
+// Unlike returning 0xFB as a uint, this never confuses a 251-byte field (encoded as 0xFC 0xFB 0x00) with NULL.
+fn read_lenenc_or_null(r: ByteReader) ?uint !Error {
+    let b = read_byte_checked(r) !>
+    let v = b.to(uint)
+    if v <= 250 : return v
+    if v == 0xFB : return null
+    if v == 0xFC {
+        require_bytes(r, 2) !>
+        return r.read_little_endian(2)
+    }
+    if v == 0xFD {
+        require_bytes(r, 3) !>
+        return r.read_little_endian(3)
+    }
+    require_bytes(r, 8) !>
+    return r.read_little_endian(8)
+}
+
+// Writes a MySQL length-encoded integer into `buf`.
+fn write_lenenc_int(buf: ByteBuffer, v: uint) {
+    if v <= 250 {
+        buf.write_byte(v.to(u8))
+    } else if v < (1 << 16) {
+        buf.write_byte(0xFC)
+        buf.write_little_endian(v, 2)
+    } else if v < (1 << 24) {
+        buf.write_byte(0xFD)
+        buf.write_little_endian(v, 3)
+    } else {
+        buf.write_byte(0xFE)
+        buf.write_little_endian(v, 8)
     }
 }
 
-// Debug helper: prints bytes as "0x..,0x.." like ptr.print_bytes, without raw pointers
+// Debug helper: prints bytes as "0x..,0x.." without raw pointers.
 fn print_bytes(data: local &[u8]) {
     let len = data.length
     let i : uint = 0
@@ -41,7 +108,7 @@ fn print_bytes(data: local &[u8]) {
     print("\n")
 }
 
-// IEEE-754 bit patterns -> floats (binary protocol FLOAT/DOUBLE columns)
+// IEEE-754 bit patterns -> floats (binary protocol FLOAT/DOUBLE columns).
 fn f32_from_bits(bits: u32) f32 {
     return @ptrv(&bits, f32)
 }

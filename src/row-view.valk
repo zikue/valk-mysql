@@ -1,0 +1,527 @@
+
+/// A bounds-checked, zero-copy view over the current fetched row inside the connection's
+/// receive buffer, returned by `Connection.fetch_row_view()`.
+///
+/// Unlike `fetch_row(Map[Value])`, reading columns through `RowView` does not allocate a
+/// `Map`, `Value` wrappers, or `String` copies for numeric/byte fields.
+///
+/// A `RowView` is valid only until the next fetch, query, `next_result`, or `close` on the
+/// connection; accessing a stale `RowView` safely throws an `Error`.
++ class RowView {
+    con: Connection
+    query_serial: uint
+    row_serial: uint
+    is_binary: bool
+    col_count: uint
+
+    /// Number of columns in this row.
+    + get column_count: uint {
+        return this.col_count
+    }
+
+    /// Returns whether this view still points to the connection's current row.
+    + fn is_valid() bool {
+        let con = this.con
+        return !con.closed && con.query_serial == this.query_serial && con.row_serial == this.row_serial
+    }
+
+    fn check_col(col: uint) !Error {
+        if !this.is_valid() {
+            throw .error("RowView is no longer valid (connection advanced to another row or query)", 0, "")
+        }
+        if col >= this.col_count {
+            throw .error("Column index %{col} out of bounds (column count: %{this.col_count})", 0, "")
+        }
+    }
+
+    /// Returns the name of column `col`.
+    + fn column_name(col: uint) String !Error {
+        this.check_col(col) !>
+        return this.con.col_names.get(col) ! throw .error("Column index out of bounds", 0, "")
+    }
+
+    /// Looks up a column index by name (case-sensitive).
+    + fn column_index(name: String) uint !Error {
+        if !this.is_valid() {
+            throw .error("RowView is no longer valid (connection advanced to another row or query)", 0, "")
+        }
+        let names = this.con.col_names
+        let i : uint = 0
+        while i < this.col_count {
+            if (names.get(i) !? "") == name : return i
+            i++
+        }
+        throw .error("Column not found: '" + name + "'", 0, "")
+    }
+
+    /// Returns whether column `col` is SQL `NULL`.
+    + fn is_null(col: uint) bool !Error {
+        this.check_col(col) !>
+        return this.con.row_col_nulls.get(col) !? true
+    }
+
+    fn raw_slice(col: uint) &[u8] {
+        let con = this.con
+        let off = con.row_col_offsets.get(col) !? 0
+        let len = con.row_col_lengths.get(col) !? 0
+        return con.reader.source.view(off, len)
+    }
+
+    fn col_full_type(col: uint) uint {
+        return this.con.col_types.get(col) !? 0
+    }
+
+    /// Reads column `col` as a signed 64-bit integer without heap allocations (0 for NULL).
+    + fn get_int(col: uint) int !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return 0
+        let slice = this.raw_slice(col)
+        let full_type = this.col_full_type(col)
+        if !this.is_binary {
+            return slice.to_int() !? (slice.to_uint() !? 0).to(int)
+        }
+        return decode_binary_slice_int(slice, full_type) !>
+    }
+
+    /// Like `get_int`, but returns `null` when column `col` is SQL `NULL`.
+    + fn get_int_or_null(col: uint) ?int !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return null
+        return this.get_int(col) !>
+    }
+
+    /// Reads column `col` as an unsigned 64-bit integer without heap allocations (0 for NULL).
+    + fn get_uint(col: uint) uint !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return 0
+        let slice = this.raw_slice(col)
+        let full_type = this.col_full_type(col)
+        if !this.is_binary {
+            return slice.to_uint() !? 0
+        }
+        return decode_binary_slice_uint(slice, full_type) !>
+    }
+
+    /// Like `get_uint`, but returns `null` when column `col` is SQL `NULL`.
+    + fn get_uint_or_null(col: uint) ?uint !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return null
+        return this.get_uint(col) !>
+    }
+
+    /// Reads column `col` as a 64-bit float without heap allocations (0.0 for NULL).
+    + fn get_float(col: uint) float !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return 0.0
+        let slice = this.raw_slice(col)
+        let full_type = this.col_full_type(col)
+        if !this.is_binary {
+            return slice.to_float() !? 0.0
+        }
+        return decode_binary_slice_float(slice, full_type) !>
+    }
+
+    /// Like `get_float`, but returns `null` when column `col` is SQL `NULL`.
+    + fn get_float_or_null(col: uint) ?float !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return null
+        return this.get_float(col) !>
+    }
+
+    /// Reads column `col` as a boolean (`1`, `"1"`, or `"true"` is true; false for NULL).
+    + fn get_bool(col: uint) bool !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return false
+        let slice = this.raw_slice(col)
+        let full_type = this.col_full_type(col)
+        if !this.is_binary {
+            return slice.equals("1") || slice.equals("true")
+        }
+        let type = full_type & 0xFF
+        if is_binary_string_like(type) {
+            return slice.equals("1") || slice.equals("true")
+        }
+        return (decode_binary_slice_int(slice, full_type) !>) == 1
+    }
+
+    /// Like `get_bool`, but returns `null` when column `col` is SQL `NULL`.
+    + fn get_bool_or_null(col: uint) ?bool !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return null
+        return this.get_bool(col) !>
+    }
+
+    /// Returns a zero-copy byte slice of column `col` directly inside the receive buffer for
+    /// text-protocol rows and binary string/BLOB/DECIMAL/JSON/ENUM/SET/BIT columns.
+    ///
+    /// For binary numeric/date/time columns, formats into the connection's scratch buffer and
+    /// returns a view of it (valid until the next `get_bytes` call). Returns an empty slice for NULL.
+    + fn get_bytes(col: uint) local &[u8] !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return ""
+        let slice = this.raw_slice(col)
+        if !this.is_binary : return slice
+        let full_type = this.col_full_type(col)
+        let type = full_type & 0xFF
+        if is_binary_string_like(type) : return slice
+        // Format binary numeric/date/time into scratch
+        let str = decode_binary_slice_string(slice, full_type) !>
+        let scratch = this.con.row_scratch
+        scratch.clear()
+        scratch.write(str)
+        return scratch.view(0, scratch.length)
+    }
+
+    /// Reads column `col` as a `String` (`""` for NULL).
+    + fn get_string(col: uint) String !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return ""
+        let slice = this.raw_slice(col)
+        if !this.is_binary : return slice.to_string()
+        let full_type = this.col_full_type(col)
+        return decode_binary_slice_string(slice, full_type) !>
+    }
+
+    /// Like `get_string`, but returns `null` when column `col` is SQL `NULL`.
+    + fn get_string_or_null(col: uint) ?String !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return null
+        return this.get_string(col) !>
+    }
+
+    /// Materializes column `col` as a `Value`.
+    + fn get_value(col: uint) Value !Error {
+        this.check_col(col) !>
+        if this.con.row_col_nulls.get(col) !? true : return Value.null()
+        let slice = this.raw_slice(col)
+        let full_type = this.col_full_type(col)
+        if !this.is_binary {
+            return decode_text_value(slice, full_type)
+        }
+        return decode_binary_slice_value(slice, full_type) !>
+    }
+}
+
+extend Connection {
+
+    /// High-performance row iterator: fetches the next row and returns a bounds-checked,
+    /// zero-copy `RowView` over the receive buffer, or `null` at the end of the result set.
+    ///
+    /// Avoids allocating `Map[Value]` and per-column `Value` / `String` objects. The returned
+    /// `RowView` becomes invalid on the next fetch, query, `next_result`, or `close`.
+    + fn fetch_row_view() ?RowView !Error {
+        if !this.next_row_packet() !> : return null
+        if this.is_statement {
+            this.scan_binary_row_offsets() !>
+        } else {
+            this.scan_text_row_offsets() !>
+        }
+        return RowView {
+            con: this
+            query_serial: this.query_serial
+            row_serial: this.row_serial
+            is_binary: this.is_statement
+            col_count: this.column_count
+        }
+    }
+
+    fn scan_text_row_offsets() !Error {
+        let r = this.reader
+        let column_count = this.column_count
+        let offsets = this.row_col_offsets
+        let lengths = this.row_col_lengths
+        let nulls = this.row_col_nulls
+        offsets.clear()
+        lengths.clear()
+        nulls.clear()
+
+        let i : uint = 0
+        while i++ < column_count {
+            let len_opt = read_lenenc_or_null(r) !>
+            if !isset(len_opt) {
+                offsets.append(0)
+                lengths.append(0)
+                nulls.append(true)
+                continue
+            }
+            require_bytes(r, len_opt) !>
+            offsets.append(r.pos)
+            lengths.append(len_opt)
+            nulls.append(false)
+            r.pos += len_opt
+        }
+    }
+
+    fn scan_binary_row_offsets() !Error {
+        let r = this.reader
+        let header = read_byte_checked(r) !>
+        if header != 0x00 : throw .error("Invalid binary row header byte: %{header}", 0, "")
+
+        let column_count = this.column_count
+        let column_types = this.col_types
+        let offsets = this.row_col_offsets
+        let lengths = this.row_col_lengths
+        let nulls = this.row_col_nulls
+        offsets.clear()
+        lengths.clear()
+        nulls.clear()
+
+        let null_bytec = (column_count + 7 + 2) / 8
+        require_bytes(r, null_bytec) !>
+        let null_data = r.source
+        let null_start = r.pos
+        r.skip(null_bytec)
+
+        let i : uint = 0
+        while i < column_count {
+            let byte_pos = (i + 2) / 8
+            let bit_pos = ((i + 2) % 8).to(u8)
+            let full_type = column_types.get(i) ! throw .error("Bug: Missing column type", 0, "")
+            let type = full_type & 0xFF
+            i++
+
+            let byte = null_data.get(null_start + byte_pos) !? 0
+            if (byte & (1 << bit_pos)) > 0 || type == FIELD_TYPE.NULL.to(uint) {
+                offsets.append(0)
+                lengths.append(0)
+                nulls.append(true)
+                continue
+            }
+
+            if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint) {
+                require_bytes(r, 1) !>
+                offsets.append(r.pos)
+                lengths.append(1)
+                nulls.append(false)
+                r.pos += 1
+            } else if type == FIELD_TYPE.SHORT.to(uint) || type == FIELD_TYPE.YEAR.to(uint) {
+                require_bytes(r, 2) !>
+                offsets.append(r.pos)
+                lengths.append(2)
+                nulls.append(false)
+                r.pos += 2
+            } else if type == FIELD_TYPE.LONG.to(uint) || type == FIELD_TYPE.INT24.to(uint) || type == FIELD_TYPE.FLOAT.to(uint) {
+                require_bytes(r, 4) !>
+                offsets.append(r.pos)
+                lengths.append(4)
+                nulls.append(false)
+                r.pos += 4
+            } else if type == FIELD_TYPE.LONGLONG.to(uint) || type == FIELD_TYPE.DOUBLE.to(uint) {
+                require_bytes(r, 8) !>
+                offsets.append(r.pos)
+                lengths.append(8)
+                nulls.append(false)
+                r.pos += 8
+            } else if is_binary_string_like(type) {
+                let strlen = read_lenenc_int(r) !>
+                require_bytes(r, strlen) !>
+                offsets.append(r.pos)
+                lengths.append(strlen)
+                nulls.append(false)
+                r.pos += strlen
+            } else if type == FIELD_TYPE.DATE.to(uint)
+            || type == FIELD_TYPE.NEWDATE.to(uint)
+            || type == FIELD_TYPE.DATETIME.to(uint)
+            || type == FIELD_TYPE.DATETIME2.to(uint)
+            || type == FIELD_TYPE.TIMESTAMP.to(uint)
+            || type == FIELD_TYPE.TIMESTAMP2.to(uint) {
+                let len = (read_byte_checked(r) !>).to(uint)
+                if len != 0 && len != 4 && len != 7 && len != 11 {
+                    throw .error("MySQL server responded with an invalid datetime value length: %{len}", 0, "")
+                }
+                require_bytes(r, len) !>
+                offsets.append(r.pos)
+                lengths.append(len)
+                nulls.append(false)
+                r.pos += len
+            } else if type == FIELD_TYPE.TIME.to(uint) || type == FIELD_TYPE.TIME2.to(uint) {
+                let len = (read_byte_checked(r) !>).to(uint)
+                if len != 0 && len != 8 && len != 12 {
+                    throw .error("MySQL server responded with an invalid time value length: %{len}", 0, "")
+                }
+                require_bytes(r, len) !>
+                offsets.append(r.pos)
+                lengths.append(len)
+                nulls.append(false)
+                r.pos += len
+            } else {
+                throw .error("Bug: Unhandled MySQL column type: %{type}", 0, "")
+            }
+        }
+    }
+}
+
+fn is_binary_string_like(type: uint) bool {
+    return type == FIELD_TYPE.STRING.to(uint)
+        || type == FIELD_TYPE.VARCHAR.to(uint)
+        || type == FIELD_TYPE.VAR_STRING.to(uint)
+        || type == FIELD_TYPE.ENUM.to(uint)
+        || type == FIELD_TYPE.SET.to(uint)
+        || type == FIELD_TYPE.LONG_BLOB.to(uint)
+        || type == FIELD_TYPE.MEDIUM_BLOB.to(uint)
+        || type == FIELD_TYPE.BLOB.to(uint)
+        || type == FIELD_TYPE.TINY_BLOB.to(uint)
+        || type == FIELD_TYPE.GEOMETRY.to(uint)
+        || type == FIELD_TYPE.BIT.to(uint)
+        || type == FIELD_TYPE.DECIMAL.to(uint)
+        || type == FIELD_TYPE.NEWDECIMAL.to(uint)
+        || type == FIELD_TYPE.JSON.to(uint)
+}
+
+fn slice_u16_le(s: local &[u8]) u16 {
+    return ((s.get(0) !? 0).to(u16) | ((s.get(1) !? 0).to(u16) << 8))
+}
+
+fn slice_u32_le(s: local &[u8]) u32 {
+    return (s.get(0) !? 0).to(u32)
+        | ((s.get(1) !? 0).to(u32) << 8)
+        | ((s.get(2) !? 0).to(u32) << 16)
+        | ((s.get(3) !? 0).to(u32) << 24)
+}
+
+fn slice_u64_le(s: local &[u8]) u64 {
+    let lo : u64 = slice_u32_le(s.view(0, 4)).to(u64)
+    let hi : u64 = slice_u32_le(s.view(4, 4)).to(u64)
+    return lo | (hi << 32)
+}
+
+fn decode_binary_slice_int(slice: local &[u8], full_type: uint) int !Error {
+    let unsigned = (full_type & UNSIGNED_TYPE) > 0
+    let type = full_type & 0xFF
+    if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint) {
+        let v = (slice.get(0) !? 0).to(int)
+        if !unsigned && v >= 0x80 : v -= 0x100
+        return v
+    }
+    if type == FIELD_TYPE.SHORT.to(uint) || type == FIELD_TYPE.YEAR.to(uint) {
+        let v = slice_u16_le(slice).to(int)
+        if !unsigned && v >= 0x8000 : v -= 0x10000
+        return v
+    }
+    if type == FIELD_TYPE.LONG.to(uint) || type == FIELD_TYPE.INT24.to(uint) {
+        let v = slice_u32_le(slice).to(int)
+        if !unsigned && v >= 0x80000000 : v -= 0x100000000
+        return v
+    }
+    if type == FIELD_TYPE.LONGLONG.to(uint) {
+        return slice_u64_le(slice).to(int)
+    }
+    if type == FIELD_TYPE.FLOAT.to(uint) {
+        return f32_from_bits(slice_u32_le(slice)).to(int)
+    }
+    if type == FIELD_TYPE.DOUBLE.to(uint) {
+        return f64_from_bits(slice_u64_le(slice)).to(int)
+    }
+    if is_binary_string_like(type) {
+        return slice.to_int() !? 0
+    }
+    return 0
+}
+
+fn decode_binary_slice_uint(slice: local &[u8], full_type: uint) uint !Error {
+    let unsigned = (full_type & UNSIGNED_TYPE) > 0
+    let type = full_type & 0xFF
+    if type == FIELD_TYPE.LONGLONG.to(uint) {
+        let raw = slice_u64_le(slice)
+        if unsigned : return raw.to(uint)
+        let s = raw.to(int)
+        return s < 0 ? 0 : s.to(uint)
+    }
+    if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint)
+    || type == FIELD_TYPE.SHORT.to(uint) || type == FIELD_TYPE.YEAR.to(uint)
+    || type == FIELD_TYPE.LONG.to(uint) || type == FIELD_TYPE.INT24.to(uint) {
+        let v = decode_binary_slice_int(slice, full_type) !>
+        return v < 0 ? 0 : v.to(uint)
+    }
+    if type == FIELD_TYPE.FLOAT.to(uint) {
+        let f = f32_from_bits(slice_u32_le(slice)).to(float)
+        return f < 0 ? 0 : f.to(uint)
+    }
+    if type == FIELD_TYPE.DOUBLE.to(uint) {
+        let f = f64_from_bits(slice_u64_le(slice)).to(float)
+        return f < 0 ? 0 : f.to(uint)
+    }
+    if is_binary_string_like(type) {
+        return slice.to_uint() !? 0
+    }
+    return 0
+}
+
+fn decode_binary_slice_float(slice: local &[u8], full_type: uint) float !Error {
+    let unsigned = (full_type & UNSIGNED_TYPE) > 0
+    let type = full_type & 0xFF
+    if type == FIELD_TYPE.FLOAT.to(uint) {
+        return f32_from_bits(slice_u32_le(slice)).to(float)
+    }
+    if type == FIELD_TYPE.DOUBLE.to(uint) {
+        return f64_from_bits(slice_u64_le(slice)).to(float)
+    }
+    if type == FIELD_TYPE.LONGLONG.to(uint) && unsigned {
+        return slice_u64_le(slice).to(float)
+    }
+    if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint)
+    || type == FIELD_TYPE.SHORT.to(uint) || type == FIELD_TYPE.YEAR.to(uint)
+    || type == FIELD_TYPE.LONG.to(uint) || type == FIELD_TYPE.INT24.to(uint)
+    || type == FIELD_TYPE.LONGLONG.to(uint) {
+        return (decode_binary_slice_int(slice, full_type) !>).to(float)
+    }
+    if is_binary_string_like(type) {
+        return slice.to_float() !? 0.0
+    }
+    return 0.0
+}
+
+fn decode_binary_slice_string(slice: local &[u8], full_type: uint) String !Error {
+    let unsigned = (full_type & UNSIGNED_TYPE) > 0
+    let type = full_type & 0xFF
+    if is_binary_string_like(type) {
+        return slice.to_string()
+    }
+    if type == FIELD_TYPE.DATE.to(uint) || type == FIELD_TYPE.NEWDATE.to(uint) {
+        return format_binary_datetime(true, slice)
+    }
+    if type == FIELD_TYPE.DATETIME.to(uint) || type == FIELD_TYPE.DATETIME2.to(uint)
+    || type == FIELD_TYPE.TIMESTAMP.to(uint) || type == FIELD_TYPE.TIMESTAMP2.to(uint) {
+        return format_binary_datetime(false, slice)
+    }
+    if type == FIELD_TYPE.TIME.to(uint) || type == FIELD_TYPE.TIME2.to(uint) {
+        return format_binary_time(slice)
+    }
+    if type == FIELD_TYPE.LONGLONG.to(uint) && unsigned {
+        return slice_u64_le(slice).to(uint).to_base(10)
+    }
+    if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint)
+    || type == FIELD_TYPE.SHORT.to(uint) || type == FIELD_TYPE.YEAR.to(uint)
+    || type == FIELD_TYPE.LONG.to(uint) || type == FIELD_TYPE.INT24.to(uint)
+    || type == FIELD_TYPE.LONGLONG.to(uint) {
+        return (decode_binary_slice_int(slice, full_type) !>).to_base(10)
+    }
+    if type == FIELD_TYPE.FLOAT.to(uint) || type == FIELD_TYPE.DOUBLE.to(uint) {
+        return (decode_binary_slice_float(slice, full_type) !>).to_string(3)
+    }
+    return ""
+}
+
+fn decode_binary_slice_value(slice: local &[u8], full_type: uint) Value !Error {
+    let unsigned = (full_type & UNSIGNED_TYPE) > 0
+    let binary = (full_type & BINARY_TYPE) > 0
+    let type = full_type & 0xFF
+    if type == FIELD_TYPE.NULL.to(uint) : return Value.null()
+    if type == FIELD_TYPE.LONGLONG.to(uint) && unsigned {
+        return Value { type: TYPE.uint, uint_value: slice_u64_le(slice).to(uint) }
+    }
+    if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint)
+    || type == FIELD_TYPE.SHORT.to(uint) || type == FIELD_TYPE.YEAR.to(uint)
+    || type == FIELD_TYPE.LONG.to(uint) || type == FIELD_TYPE.INT24.to(uint)
+    || type == FIELD_TYPE.LONGLONG.to(uint) {
+        return Value { type: TYPE.int, int_value: decode_binary_slice_int(slice, full_type) !> }
+    }
+    if type == FIELD_TYPE.FLOAT.to(uint) || type == FIELD_TYPE.DOUBLE.to(uint) {
+        return Value { type: TYPE.float, float_value: decode_binary_slice_float(slice, full_type) !> }
+    }
+    if is_binary_string_like(type) {
+        if binary : return Value { type: TYPE.bytes, string_value: slice.to_string() }
+        return Value { type: TYPE.string, string_value: slice.to_string() }
+    }
+    return Value { type: TYPE.string, string_value: decode_binary_slice_string(slice, full_type) !> }
+}

@@ -63,13 +63,7 @@ class SqlDriver is sql.Driver {
     }
 
     + fn ping() bool {
-        if this.con.closed : return false
-        let con = this.con
-        con.query("SELECT 1") ! return false
-        let row: Map[Value] = .{}
-        let found = con.fetch_row(row) ! return false
-        con.stop_query()
-        return found
+        return this.con.ping()
     }
 
     + fn close() {
@@ -77,10 +71,9 @@ class SqlDriver is sql.Driver {
     }
 }
 
-// The rows of one query
+// The rows of one query, populated directly from the zero-copy RowView scanner
 class SqlRows is sql.Rows {
     con: Connection
-    driver_row: Map[Value] (.{})
     // The statement these rows belong to. A connection runs one statement at a time, so a
     // second one leaves these rows with nothing to read, which is worth saying out loud.
     serial: uint (0)
@@ -94,12 +87,52 @@ class SqlRows is sql.Rows {
                 ""
             )
         }
-        let driver_row = this.driver_row
-        let found = con.fetch_row(driver_row) ! throw to_sql_error(E, "")
-        if !found : return false
+        let view = con.fetch_row_view() ! throw to_sql_error(E, "")
+        if !isset(view) : return false
         row.clear()
-        each driver_row as value, column {
-            row.set(column, to_sql_value(value))
+        let count = view.column_count
+        let names = con.col_names
+        let types = con.col_types
+        let i : uint = 0
+        while i < count {
+            let name = names.get(i) !? ""
+            let is_null = view.is_null(i) ! throw to_sql_error(E, "")
+            if is_null {
+                row.set(name, sql.Value.null())
+                i++
+                continue
+            }
+            let full_type = types.get(i) !? 0
+            let unsigned = (full_type & UNSIGNED_TYPE) > 0
+            let binary = (full_type & BINARY_TYPE) > 0
+            let type = full_type & 0xFF
+
+            if type == FIELD_TYPE.NULL.to(uint) {
+                row.set(name, sql.Value.null())
+            } else if type == FIELD_TYPE.LONGLONG.to(uint) && unsigned {
+                let u = view.get_uint(i) ! throw to_sql_error(E, "")
+                if u <= int.$max.to(uint) {
+                    row.set(name, sql.Value.of_int(u.to(int)))
+                } else {
+                    row.set(name, sql.Value.of(u.to_base(10)))
+                }
+            } else if type == FIELD_TYPE.TINY.to(uint) || type == FIELD_TYPE.BOOL.to(uint)
+            || type == FIELD_TYPE.SHORT.to(uint) || type == FIELD_TYPE.YEAR.to(uint)
+            || type == FIELD_TYPE.LONG.to(uint) || type == FIELD_TYPE.INT24.to(uint)
+            || type == FIELD_TYPE.LONGLONG.to(uint) {
+                let v = view.get_int(i) ! throw to_sql_error(E, "")
+                row.set(name, sql.Value.of_int(v))
+            } else if type == FIELD_TYPE.FLOAT.to(uint) || type == FIELD_TYPE.DOUBLE.to(uint) {
+                let v = view.get_float(i) ! throw to_sql_error(E, "")
+                row.set(name, sql.Value.of_float(v))
+            } else if binary {
+                let b = view.get_bytes(i) ! throw to_sql_error(E, "")
+                row.set(name, sql.Value.of_blob_bytes(b))
+            } else {
+                let s = view.get_string(i) ! throw to_sql_error(E, "")
+                row.set(name, sql.Value.of(s))
+            }
+            i++
         }
         return true
     }
@@ -117,15 +150,8 @@ fn to_driver_value(value: sql.Value) Value {
     if type == sql.TYPE.bool : return Value { type: TYPE.int, int_value: value.to_int() }
     if type == sql.TYPE.int : return Value { type: TYPE.int, int_value: value.int_value }
     if type == sql.TYPE.float : return Value { type: TYPE.float, float_value: value.float_value }
+    if type == sql.TYPE.blob : return Value { type: TYPE.bytes, string_value: value.text }
     return Value { type: TYPE.string, string_value: value.text }
-}
-
-fn to_sql_value(value: Value) sql.Value {
-    let type = value.type
-    if type == TYPE.null : return sql.Value.null()
-    if type == TYPE.int : return sql.Value.of_int(value.to_int())
-    if type == TYPE.float : return sql.Value.of_float(value.to_float())
-    return sql.Value.of(value.to_string())
 }
 
 // Maps an error of this package onto a `sql.Error`.
@@ -147,9 +173,11 @@ fn for_state(sqlstate: String, code: uint, message: String, statement: String) s
     if code == 1290 || code == 1836 : return .readonly(message, driver_code, statement)
     // 2002/2003/2006/2013 are the connection numbers
     if code == 2002 || code == 2003 || code == 2006 || code == 2013 : return .connect(message, driver_code, statement)
-    let kind = sqlstate.range(0, 2)
-    if kind == "23" : return .constraint(message, driver_code, statement)
-    if kind == "42" || kind == "21" || kind == "22" : return .syntax(message, driver_code, statement)
-    if kind == "08" : return .connect(message, driver_code, statement)
+    if sqlstate.length >= 2 {
+        let kind = sqlstate.range(0, 2)
+        if kind == "23" : return .constraint(message, driver_code, statement)
+        if kind == "42" || kind == "21" || kind == "22" : return .syntax(message, driver_code, statement)
+        if kind == "08" : return .connect(message, driver_code, statement)
+    }
     return .error(message, driver_code, statement)
 }

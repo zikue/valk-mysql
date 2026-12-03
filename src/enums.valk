@@ -1,33 +1,27 @@
 
-enum ASYNC : i32 {
-    COMPLETE
-    NOT_READY
-    ERROR
-    COMPLETE_NO_MORE_RESULTS
-}
-
+// MySQL protocol field type codes
 enum FIELD_TYPE : i32 {
-    DECIMAL
-    TINY
-    SHORT
-    LONG
-    FLOAT
-    DOUBLE // 5
-    NULL
-    TIMESTAMP
-    LONGLONG
-    INT24
-    DATE // 10
-    TIME
-    DATETIME
-    YEAR
-    NEWDATE
-    VARCHAR
-    BIT
-    TIMESTAMP2
-    DATETIME2
-    TIME2
-    TYPED_ARRAY
+    DECIMAL (0)
+    TINY (1)
+    SHORT (2)
+    LONG (3)
+    FLOAT (4)
+    DOUBLE (5)
+    NULL (6)
+    TIMESTAMP (7)
+    LONGLONG (8)
+    INT24 (9)
+    DATE (10)
+    TIME (11)
+    DATETIME (12)
+    YEAR (13)
+    NEWDATE (14)
+    VARCHAR (15)
+    BIT (16)
+    TIMESTAMP2 (17)
+    DATETIME2 (18)
+    TIME2 (19)
+    TYPED_ARRAY (20)
     INVALID (243)
     BOOL (244)
     JSON (245)
@@ -44,11 +38,22 @@ enum FIELD_TYPE : i32 {
 }
 
 enum CURSOR {
-  NONE (0)
-  READ_ONLY (1)
-  FOR_UPDATE (2)
-  SCROLLABLE (4)
-  // On when the client will send the parameter count
-  // even for 0 parameters.
-  PARAMETER_COUNT_AVAILABLE (8)
+    NONE (0)
+    READ_ONLY (1)
+    FOR_UPDATE (2)
+    SCROLLABLE (4)
+    // On when the client will send the parameter count
+    // even for 0 parameters.
+    PARAMETER_COUNT_AVAILABLE (8)
 }
+
+// MySQL protocol command bytes
+value COM_QUIT (0x01)
+value COM_INIT_DB (0x02)
+value COM_QUERY (0x03)
+value COM_PING (0x0E)
+value COM_STMT_PREPARE (0x16)
+value COM_STMT_EXECUTE (0x17)
+value COM_STMT_SEND_LONG_DATA (0x18)
+value COM_STMT_CLOSE (0x19)
+value COM_RESET_CONNECTION (0x1F)

@@ -1,6 +1,7 @@
 
-extern fn RSA_public_encrypt(len: i32, in: ptr, out: ptr, rsa_public_key: cstring, padding: i32) i32;
+extern fn RSA_public_encrypt(len: i32, in: ptr, out: ptr, rsa_public_key: ptr, padding: i32) i32;
 extern fn RSA_size(rsa: ptr) i32;
+extern fn RSA_free(rsa: ptr);
 extern fn BIO_new_mem_buf(buf: ptr, len: i32) ?ptr;
 extern fn PEM_read_bio_RSA_PUBKEY(bp: ptr, x: ?ptr, cb: ?ptr, u: ?ptr) ?ptr;
 extern fn BIO_free(bp: ptr) i32;
@@ -11,22 +12,24 @@ extend Connection {
 
     fn handshake_extra_data() bool !Error {
         let r = this.reader
-        if r.read_byte() != 0x01 {
+        let header = read_byte_checked(r) !>
+        if header != 0x01 {
             r.rewind(1)
             return false
         }
         // Further auth data required
         if this.auth_plugin == "caching_sha2_password" {
-            let byte = r.read_byte()
+            let byte = read_byte_checked(r) !>
             if byte == 0x03 {
                 // Fast auth ok, receive ok packet
                 this.recv() !>
                 return true
             } else if byte == 0x04 {
                 // Fast auth failed, full auth required
-                if this.ssl_active {
-                    // Send plain password + 0x00 byte
+                if this.ssl_active || this.is_unix {
+                    // Send plain password + 0x00 byte over TLS or Unix socket
                     let s = this.sender
+                    s.clear()
                     s.write(this.password)
                     s.write_byte(0)
                     this.send() !>
@@ -34,47 +37,65 @@ extend Connection {
                     this.recv() !>
                     return true
                 }
-                // No SSL: use RSA encrypted password
-                // Step 1. Request public key (unless you already have it)
+                // No SSL over TCP: use RSA encrypted password
+                // Step 1. Request public key (unless we already have it)
                 let key = this.rsa_public_key
                 if !isset(key) {
                     let s = this.sender
+                    s.clear()
                     s.write_byte(0x02)
                     this.send() !>
                     // Receive key
                     this.recv() !>
                     this.check_error() !>
-                    if r.read_byte() != 0x01 : throw .error("Invalid RSA key response from the mysql server", 0, "")
+                    if (read_byte_checked(r) !>) != 0x01 : throw .error("Invalid RSA key response from the mysql server", 0, "")
                     key = r.read_remaining_string()
                     this.rsa_public_key = key
                 }
                 // Step 2 + 3. Encrypt password straight into the send buffer and send it
+                this.sender.clear()
                 this.write_rsa_encrypted_password(key, this.sender) !>
                 this.send() !>
                 // Receive OK
                 this.recv() !>
                 return true
             }
+        } else if this.auth_plugin == "sha256_password" {
+            // Server replied with 0x01 + PEM RSA public key
+            let key = r.read_remaining_string()
+            this.rsa_public_key = key
+            this.sender.clear()
+            this.write_rsa_encrypted_password(key, this.sender) !>
+            this.send() !>
+            // Receive OK or ERR
+            this.recv() !>
+            return true
         }
         this.unsupported() !>
     }
 
     // Password XOR'd with the scramble, zero-terminated, then RSA/OAEP encrypted with the server key.
-    // Uses `packetbuf` as scratch (it is only used inside send()), so nothing is allocated.
+    // Uses `packetbuf` as scratch and wipes it via `defer` even on error.
     fn write_rsa_encrypted_password(key: String, to: ByteBuffer) !Error {
         let scramble = this.salt
         let scramble_len = scramble.length
+        if scramble_len == 0 : throw .handshake("Invalid empty authentication scramble from MySQL server")
         let password = this.password
         let in = this.packetbuf
         in.clear()
-        let in_len = password.length + 1 // Include the 0x00 terminator (password[len] reads as 0)
+        defer {
+            let k : uint = 0
+            while k < in.length : in[k++] = 0
+            in.clear()
+        }
         let i : uint = 0
-        while i < in_len {
+        while i < password.length {
             in.write_byte(password[i] ^ scramble[i % scramble_len])
             i++
         }
+        // Explicit NUL terminator XOR'd with scramble (never reads past password.length)
+        in.write_byte(0 ^ scramble[password.length % scramble_len])
         rsa_public_encrypt(key, in, to) !>
-        in.clear()
     }
 }
 
@@ -86,7 +107,11 @@ fn rsa_public_encrypt(key: String, in: ByteBuffer, out: ByteBuffer) !Error {
     let rsa = PEM_read_bio_RSA_PUBKEY(bio, null, null, null)
     BIO_free(bio)
     if !isset(rsa) : throw .error("Failed to parse MySQL RSA public key", 0, "")
-    let out_len = RSA_size(rsa).to(uint)
+    defer RSA_free(rsa)
+
+    let rsa_len = RSA_size(rsa)
+    if rsa_len <= 0 : throw .error("Invalid RSA public key size", 0, "")
+    let out_len = rsa_len.to(uint)
     out.reserve(out_len)
     let res = RSA_public_encrypt(in.length.to(i32), in.data, out.data.@offset(out.length), rsa, RSA_PKCS1_OAEP_PADDING)
     if res <= 0 : throw .error("Failed to encrypt password using the mysql RSA public key", 0, "")

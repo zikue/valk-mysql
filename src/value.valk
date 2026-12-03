@@ -1,88 +1,230 @@
 
 use valk.json
 
+/// The kind of data stored inside a `Value`.
 + enum TYPE {
+    /// SQL NULL.
     null
+    /// Signed 64-bit integer.
     int
+    /// Unsigned 64-bit integer (e.g. `BIGINT UNSIGNED`).
+    uint
+    /// 64-bit IEEE-754 floating-point number.
     float
+    /// UTF-8 / text string (also used for exact `DECIMAL`/`NEWDECIMAL`, `DATE`/`TIME`/`DATETIME`, `JSON`).
     string
+    /// Raw binary bytes (`BLOB`, `BINARY`, `VARBINARY`, `BIT`, `GEOMETRY`).
+    bytes
+    /// List of values for `IN (:ids)` expansion in `Connection.query`.
     array
 }
 
+/// A dynamically typed SQL value used for query parameters and fetched cells.
 + class Value {
     type: TYPE
     int_value: int (0)
+    uint_value: uint (0)
     float_value: float (0)
     string_value: String ("")
     array_items: ?Array[Value]
 
-    /// Returns whether the value is NULL.
-    + fn is_null() bool {
-        return this.type == TYPE.null
-    }
-
-    + fn to_bool() bool $auto {
-        let type = this.type
-        if type == TYPE.int : return this.int_value == 1
-        if type == TYPE.string : return this.string_value == "true" || this.string_value == "1"
-        if type == TYPE.float : return this.float_value == 1
-        return this.int_value == 1
-    }
-
-    + fn to_string() String $auto {
-        let type = this.type
-        if type == TYPE.string : return this.string_value
-        if type == TYPE.int : return this.int_value.to_base(10)
-        if type == TYPE.float : return this.float_value.to_string(3)
-        return this.string_value
-    }
-
-    + fn to_int() int $auto {
-        let type = this.type
-        if type == TYPE.int : return this.int_value
-        if type == TYPE.string : return this.string_value.to_int() !? 0
-        if type == TYPE.float : return this.float_value.to(int)
-        return this.int_value
-    }
-
-    + fn to_float() float $auto {
-        let type = this.type
-        if type == TYPE.float : return this.float_value
-        if type == TYPE.int : return this.int_value
-        if type == TYPE.string : return this.string_value.to_float() !? 0
-        return this.float_value
-    }
-
-    + fn to_json() json.Value $auto {
-        let type = this.type
-        if type == TYPE.string : return json.decode(this.string_value) !? json.new_null()
-        if type == TYPE.float : return json.new_float(this.float_value)
-        if type == TYPE.int : return json.new_int(this.int_value)
-        return json.new_null()
-    }
-
+    /// Returns a `NULL` value.
     + static fn null() Value {
         return Value {
             type: TYPE.null
         }
     }
 
+    /// Returns a signed integer `Value`.
+    + static fn of_int(v: int) Value {
+        return Value {
+            type: TYPE.int
+            int_value: v
+        }
+    }
+
+    /// Returns an unsigned 64-bit integer `Value` (sent with MySQL's unsigned flag in prepared statements).
+    + static fn of_uint(v: uint) Value {
+        return Value {
+            type: TYPE.uint
+            uint_value: v
+        }
+    }
+
+    /// Returns a floating-point `Value`.
+    + static fn of_float(v: float) Value {
+        return Value {
+            type: TYPE.float
+            float_value: v
+        }
+    }
+
+    /// Returns a text string `Value`.
+    + static fn of_string(v: String) Value {
+        return Value {
+            type: TYPE.string
+            string_value: v
+        }
+    }
+
+    /// Returns a boolean `Value` (encoded as integer `1` or `0` for MySQL).
+    + static fn of_bool(v: bool) Value {
+        return Value {
+            type: TYPE.int
+            int_value: v ? 1 : 0
+        }
+    }
+
+    /// Returns a binary/BLOB `Value` copied from `data` (preserving embedded NUL bytes).
+    + static fn bytes(data: local &[u8]) Value {
+        return Value {
+            type: TYPE.bytes
+            string_value: data.to_string()
+        }
+    }
+
+    /// Returns whether the value is `NULL`.
+    + fn is_null() bool {
+        return this.type == TYPE.null
+    }
+
+    /// Returns whether the value holds a signed integer.
+    + fn is_int() bool {
+        return this.type == TYPE.int
+    }
+
+    /// Returns whether the value holds an unsigned 64-bit integer.
+    + fn is_uint() bool {
+        return this.type == TYPE.uint
+    }
+
+    /// Returns whether the value holds a floating-point number.
+    + fn is_float() bool {
+        return this.type == TYPE.float
+    }
+
+    /// Returns whether the value holds text.
+    + fn is_string() bool {
+        return this.type == TYPE.string
+    }
+
+    /// Returns whether the value holds raw binary bytes.
+    + fn is_bytes() bool {
+        return this.type == TYPE.bytes
+    }
+
+    /// Returns whether the value holds an array of values for `IN (:ids)` expansion.
+    + fn is_array() bool {
+        return this.type == TYPE.array
+    }
+
+    /// Converts the value to a `bool` (`1` or `"true"` / `"1"` is true).
+    + fn to_bool() bool $auto {
+        let type = this.type
+        if type == TYPE.int : return this.int_value == 1
+        if type == TYPE.uint : return this.uint_value == 1
+        if type == TYPE.string || type == TYPE.bytes : return this.string_value == "true" || this.string_value == "1"
+        if type == TYPE.float : return this.float_value == 1
+        return false
+    }
+
+    /// Converts the value to a `String`.
+    + fn to_string() String $auto {
+        let type = this.type
+        if type == TYPE.string || type == TYPE.bytes : return this.string_value
+        if type == TYPE.int : return this.int_value.to_base(10)
+        if type == TYPE.uint : return this.uint_value.to_base(10)
+        if type == TYPE.float : return this.float_value.to_string(3)
+        return ""
+    }
+
+    /// Returns the raw bytes of the value (for strings/bytes without copying; numbers formatted as text).
+    + fn to_bytes() &[u8] {
+        let type = this.type
+        if type == TYPE.bytes || type == TYPE.string : return this.string_value
+        return this.to_string()
+    }
+
+    /// Converts the value to a signed `int` (returns 0 on NULL or non-numeric text).
+    + fn to_int() int $auto {
+        let type = this.type
+        if type == TYPE.int : return this.int_value
+        if type == TYPE.uint : return this.uint_value.to(int)
+        if type == TYPE.string || type == TYPE.bytes : return this.string_value.to_int() !? 0
+        if type == TYPE.float : return this.float_value.to(int)
+        return 0
+    }
+
+    /// Converts the value to an unsigned `uint` (returns 0 on NULL, negative int, or non-numeric text).
+    + fn to_uint() uint $auto {
+        let type = this.type
+        if type == TYPE.uint : return this.uint_value
+        if type == TYPE.int : return this.int_value < 0 ? 0 : this.int_value.to(uint)
+        if type == TYPE.string || type == TYPE.bytes : return this.string_value.to_uint() !? 0
+        if type == TYPE.float : return this.float_value < 0 ? 0 : this.float_value.to(uint)
+        return 0
+    }
+
+    /// Converts the value to a `float` (returns 0 on NULL or non-numeric text).
+    + fn to_float() float $auto {
+        let type = this.type
+        if type == TYPE.float : return this.float_value
+        if type == TYPE.int : return this.int_value.to(float)
+        if type == TYPE.uint : return this.uint_value.to(float)
+        if type == TYPE.string || type == TYPE.bytes : return this.string_value.to_float() !? 0
+        return 0
+    }
+
+    /// Decodes a string/bytes value as JSON, or wraps numbers in a `json.Value`.
+    + fn to_json() json.Value $auto {
+        let type = this.type
+        if type == TYPE.string || type == TYPE.bytes : return json.decode(this.string_value) !? json.new_null()
+        if type == TYPE.float : return json.new_float(this.float_value)
+        if type == TYPE.int : return json.new_int(this.int_value)
+        if type == TYPE.uint {
+            if this.uint_value <= int.$max.to(uint) : return json.new_int(this.uint_value.to(int))
+            return json.decode(this.uint_value.to_base(10)) !? json.new_float(this.uint_value.to(float))
+        }
+        return json.new_null()
+    }
+
+    /// Like `to_bool`, but returns `null` when the value is `NULL`.
     + fn to_bool_or_null() ?bool $auto {
         if this.type == TYPE.null : return null
         return this.to_bool()
     }
+
+    /// Like `to_string`, but returns `null` when the value is `NULL`.
     + fn to_string_or_null() ?String $auto {
         if this.type == TYPE.null : return null
         return this.to_string()
     }
+
+    /// Like `to_bytes`, but returns `null` when the value is `NULL`.
+    + fn to_bytes_or_null() ?&[u8] {
+        if this.type == TYPE.null : return null
+        return this.to_bytes()
+    }
+
+    /// Like `to_int`, but returns `null` when the value is `NULL`.
     + fn to_int_or_null() ?int $auto {
         if this.type == TYPE.null : return null
         return this.to_int()
     }
+
+    /// Like `to_uint`, but returns `null` when the value is `NULL`.
+    + fn to_uint_or_null() ?uint $auto {
+        if this.type == TYPE.null : return null
+        return this.to_uint()
+    }
+
+    /// Like `to_float`, but returns `null` when the value is `NULL`.
     + fn to_float_or_null() ?float $auto {
         if this.type == TYPE.null : return null
         return this.to_float()
     }
+
+    /// Like `to_json`, but returns `null` when the value is `NULL`.
     + fn to_json_or_null() ?json.Value $auto {
         if this.type == TYPE.null : return null
         return this.to_json()
@@ -108,8 +250,8 @@ extend int {
 extend uint {
     + fn to_mysql_value() Value $auto {
         return Value {
-            type: TYPE.int
-            int_value: this
+            type: TYPE.uint
+            uint_value: this
         }
     }
 }
@@ -156,6 +298,8 @@ extend Array[T] {
     }
 }
 
+/// Converts any supported Valk value (integers, unsigned integers, floats, booleans, strings,
+/// `json.Value`, nullable variants, and arrays) into a `Value`.
 + fn convert(ndata: $T) Value {
 
     #if T.$is_nullable
@@ -170,18 +314,23 @@ extend Array[T] {
     return data.to(Value)
     #elif T.$has_method(to_mysql_value)
     return data.to_mysql_value()
+    #elif T.$is_type_of(uint) || T.$is_type_of(u64)
+    return Value {
+        type: TYPE.uint
+        uint_value: data.to(uint)
+    }
     #elif T.$is_integer
-    return Value { 
+    return Value {
         type: TYPE.int
         int_value: data.to(int)
     }
     #elif T.$is_float
-    return Value { 
+    return Value {
         type: TYPE.float
         float_value: data.to(float)
     }
     #elif T.$is_bool
-    return Value { 
+    return Value {
         type: TYPE.int
         int_value: data ? 1 : 0
     }

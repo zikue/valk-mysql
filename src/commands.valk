@@ -1,0 +1,102 @@
+
+extend Connection {
+
+    /// Checks whether the server is alive using the lightweight `COM_PING` protocol command.
+    ///
+    /// Returns `false` if the connection is closed or the server does not respond with OK.
+    + fn ping() bool {
+        if this.closed : return false
+        if this.in_progress : this.stop_query()
+        this.query_serial++
+        this.row_serial++
+
+        let s = this.sender
+        s.clear()
+        s.write_byte(COM_PING)
+        this.seqid = 0
+        this.send() ! return false
+        this.recv() ! return false
+        this.check_error() ! return false
+        let r = this.reader
+        let h = read_byte_checked(r) ! return false
+        if h != 0x00 : return false
+        this.parse_ok_tail(r) ! return false
+        return true
+    }
+
+    /// Switches the connection's default database (schema) using `COM_INIT_DB`.
+    + fn select_db(db: String) !Error {
+        if this.closed : throw .error("The connection is closed", 0, "")
+        if this.in_progress : this.stop_query()
+        this.query_serial++
+        this.row_serial++
+
+        let s = this.sender
+        s.clear()
+        s.write_byte(COM_INIT_DB)
+        s.write(db)
+        this.seqid = 0
+        this.send() !>
+        this.recv() !>
+        this.check_error() !>
+        let r = this.reader
+        let h = read_byte_checked(r) !>
+        if h != 0x00 : throw .error("Unexpected COM_INIT_DB response", 0, "")
+        this.parse_ok_tail(r) !>
+        this.db = db
+    }
+
+    /// Resets session state on the server (`COM_RESET_CONNECTION`) without re-authenticating,
+    /// rolling back active transactions, clearing temporary tables/session variables, and
+    /// releasing server-side prepared statements. Useful before returning a connection to a pool.
+    + fn reset_connection() !Error {
+        if this.closed : throw .error("The connection is closed", 0, "")
+        if this.in_progress : this.stop_query()
+        this.query_serial++
+        this.row_serial++
+
+        let s = this.sender
+        s.clear()
+        s.write_byte(COM_RESET_CONNECTION)
+        this.seqid = 0
+        this.send() !>
+        this.recv() !>
+        this.check_error() !>
+        let r = this.reader
+        let h = read_byte_checked(r) !>
+        if h != 0x00 : throw .error("Unexpected COM_RESET_CONNECTION response", 0, "")
+        this.parse_ok_tail(r) !>
+
+        // Server discards all prepared statements on reset
+        this.statements.clear()
+        this.ephemeral_stmt_id = 0
+        this.clear_binds()
+        this.final_binds.clear()
+    }
+
+    /// Starts a transaction (`START TRANSACTION`).
+    + fn begin() !Error {
+        let _ = this.exec("START TRANSACTION") !>
+    }
+
+    /// Commits the current transaction (`COMMIT`).
+    + fn commit() !Error {
+        let _ = this.exec("COMMIT") !>
+    }
+
+    /// Rolls back the current transaction (`ROLLBACK`).
+    + fn rollback() !Error {
+        let _ = this.exec("ROLLBACK") !>
+    }
+
+    /// Runs `body` inside a transaction, committing if it returns normally or rolling back
+    /// and rethrowing if `body` throws an `Error`.
+    + fn transaction(body: fn(Connection)(!Error)) !Error {
+        this.begin() !>
+        body(this) ! {
+            this.rollback() _
+            throw E
+        }
+        this.commit() !>
+    }
+}

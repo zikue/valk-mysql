@@ -4,26 +4,22 @@ use valk.net
 extend Connection {
 
     fn enable_ssl() !Error {
-        // Response
-        let ccaps = this.get_caps()
-        ccaps |=  CAP.CLIENT_SSL
-        //
-        let ccharset : u8 = 45 // utf8mb4_general_ci
+        // SSLRequest packet
+        let ccaps = this.get_caps() | CAP.CLIENT_SSL
 
-        // Write resp
         let s = this.sender
+        s.clear()
         // Client caps
         s.write_u32_le(ccaps.to(u32))
         // Max packet size
         s.write_u32_le(0xFFFFFF)
         // Charset
-        s.write_byte(ccharset)
+        s.write_byte(this.charset)
         // Filler (0x00 bytes)
         s.fill(0x00, 23)
 
-        //
+        // MySQL sends no packet in response to SSLRequest; TLS handshake starts immediately
         this.send() !>
-        this.check_error() !>
 
         let options = this.ssl
         let ssl = net.Ssl.new()
@@ -38,7 +34,7 @@ extend Connection {
                 throw .connect("Cannot use the client certificate '" + certificate + "' with the key '" + key + "'")
             }
         }
-        this.con.ssl_connect(ssl) ! {
+        this.con.ssl_connect(ssl, this.connect_timeout_ms) ! {
             throw .connect("Failed to establish SSL connection: " + ssl.get_error_message())
         }
         this.ssl_active = true

@@ -2,67 +2,104 @@
 use valk.net
 use valk.time
 
+// Maximum payload size of a single MySQL packet frame (2^24 - 1 = 16,777,215 bytes).
+value MAX_MYSQL_FRAME (0xFFFFFF)
+// Target chunk size when reading from the socket directly into `data_in`.
+value RECV_CHUNK_SIZE (32768)
+// Threshold before compacting consumed bytes at the front of `data_in`.
+value COMPACT_MIN_OFFSET (16384)
+
 /// Connects and logs in.
 ///
 /// `host` may be a host name, an IP address, or a Unix domain socket path starting with `/`
 /// (for example `/var/run/mysqld/mysqld.sock`). TLS is used over TCP when the server offers it,
 /// without checking the certificate; `prefer` skips TLS over Unix domain sockets. `connect_with`
-/// takes other `SslOptions`.
+/// takes other `SslOptions`, and `connect_options` / `connect_url` expose timeouts, charset,
+/// and safety limits.
 + fn connect(host: String, user: String, password: String, db: ?String, port: u32 (3306), ssl: SslMode (SslMode.prefer)) Connection !Error {
     return connect_with(host, user, password, db, port, SslOptions { mode: ssl }) !>
 }
 
 /// Connects and logs in over a Unix domain socket.
 + fn connect_unix(socket_path: String, user: String, password: String, db: ?String (null)) Connection !Error {
-    let sock = dial_socket(socket_path, 0, true) !>
-    return open_connection(sock, socket_path, user, password, db, SslOptions { mode: SslMode.disable }, true) !>
+    return connect_options(ConnectOptions {
+        host: socket_path
+        user: user
+        password: password
+        db: db
+        ssl: SslOptions { mode: SslMode.disable }
+    }) !>
 }
 
 /// Connects and logs in with the TLS settings in `ssl`, such as a CA file to check the server
 /// certificate against, or a client certificate.
 + fn connect_with(host: String, user: String, password: String, db: ?String, port: u32 (3306), ssl: SslOptions) Connection !Error {
-    let unix = host.starts_with("/")
-    if unix && (ssl.mode == SslMode.require || ssl.mode == SslMode.verify_full) {
-        throw .connect("TLS is not supported over a Unix domain socket")
-    }
-    let sock = dial_socket(host, port, unix) !>
-    return open_connection(sock, host, user, password, db, ssl, unix) !>
-}
-
-fn dial_socket(host: String, port: u32, unix: bool) net.TcpConnection !Error {
-    if unix {
-        return net.unix_client(host) ! throw .connect("Failed to connect to Unix socket '%{host}'")
-    }
-    return net.tcp_client(host, port.to(u16)) ! throw .connect("Failed to connect to socket")
-}
-
-fn open_connection(sock: net.TcpConnection, host: String, user: String, password: String, db: ?String, ssl: SslOptions, is_unix: bool) Connection !Error {
-    let col_types = Array[uint]{}
-    let col_names = Array[String]{}
-    let con = Connection {
-        con: sock
+    return connect_options(ConnectOptions {
         host: host
-        username: user
+        port: port
+        user: user
         password: password
         db: db
         ssl: ssl
+    }) !>
+}
+
+/// Connects and logs in using full `ConnectOptions` (timeouts, charset, TLS, safety limits).
++ fn connect_options(options: ConnectOptions) Connection !Error {
+    let unix = options.host.starts_with("/")
+    if unix && (options.ssl.mode == SslMode.require || options.ssl.mode == SslMode.verify_full) {
+        throw .connect("TLS is not supported over a Unix domain socket")
+    }
+    if !unix && (options.port == 0 || options.port > 65535) {
+        throw .connect("Invalid TCP port: %{options.port}")
+    }
+    let sock = dial_socket(options.host, options.port, unix, options.connect_timeout_ms) !>
+    sock.set_timeouts(options.read_timeout_ms, options.write_timeout_ms)
+    return open_connection(sock, options, unix) !>
+}
+
+/// Connects and logs in using a MySQL URL (`mysql://user:pass@host:3306/db?param=value`).
++ fn connect_url(dsn: String) Connection !Error {
+    let options = parse_url(dsn) !>
+    return connect_options(options) !>
+}
+
+fn dial_socket(host: String, port: u32, unix: bool, timeout_ms: uint) net.TcpConnection !Error {
+    if unix {
+        return net.unix_client(host, timeout_ms) ! throw .connect("Failed to connect to Unix socket '%{host}'")
+    }
+    return net.tcp_client(host, port.to(u16), timeout_ms) ! throw .connect("Failed to connect to socket")
+}
+
+fn open_connection(sock: net.TcpConnection, options: ConnectOptions, is_unix: bool) Connection !Error {
+    let max_pkt = options.max_packet_size > 0 ? options.max_packet_size : DEFAULT_MAX_PACKET_SIZE
+    let con = Connection {
+        con: sock
+        host: options.host
+        username: options.user
+        password: options.password
+        db: options.db
+        ssl: options.ssl
         is_unix: is_unix
+        charset: options.charset
+        connect_timeout_ms: options.connect_timeout_ms
+        opt_multi_statements: options.multi_statements
+        opt_found_rows: options.found_rows
+        max_packet_size: max_pkt
+        max_cached_statements: options.max_cached_statements
         reader: ByteReader.new("")
-        //
-        default_column_types: col_types
-        default_column_names: col_names
-        column_types: col_types
-        column_names: col_names
     }
     con.init() ! {
         con.close()
         throw E
     }
+    con.handshake_done = true
     con.password = "" // clear from memory
 
     return con
 }
 
+/// A live connection to a MySQL or MariaDB server.
 + class Connection {
     con: net.TcpConnection
     //
@@ -72,32 +109,83 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
     db: ?String
     ssl: SslOptions
     is_unix: bool (false)
-    // Data in
-    data_in: ByteBuffer (.new())
-    packet_end: uint (0) // End of the packet `reader` currently views inside data_in (compacted on next recv)
+    charset: u8 (DEFAULT_CHARSET)
+    connect_timeout_ms: uint (DEFAULT_CONNECT_TIMEOUT_MS)
+    opt_multi_statements: bool (true)
+    opt_found_rows: bool (false)
+    max_packet_size: uint (DEFAULT_MAX_PACKET_SIZE)
+    max_cached_statements: uint (DEFAULT_MAX_CACHED_STATEMENTS)
+    // Data in: linear buffer with read cursor to avoid O(N^2) memmoves
+    data_in: ByteBuffer (.new(RECV_CHUNK_SIZE))
+    read_offset: uint (0)
+    packet_end: uint (0)
+    multi_in: ByteBuffer (.new(0)) // Reused only when reassembling >16MB multi-frame packets
     reader: ByteReader
     // Data out
     packetbuf: ByteBuffer (.new())
     sender: ByteBuffer (.new())
     querybuf: ByteBuffer (.new()) // Reused when rewriting named parameters
-    recv_scratch: mut &[u8] ([u8]{ 0 x 1024 }) // Reused socket read buffer
     //
     seqid: u8 (0)
     // Connection info
-    con_id : uint (0)
-    scaps: uint (0) // Server
-    caps: uint (0) // Client
+    con_id: uint (0)
+    version_str: String ("")
+    scaps: uint (0) // Server capabilities
+    caps: uint (0) // Negotiated client capabilities
+    status_flags: uint (0)
+    warnings: uint (0)
     auth_plugin: String ("")
-    auth_data: String ("")
     salt: String ("")
     rsa_public_key: ?String
-    //
+    handshake_done: bool (false)
     // Whether the connection runs over TLS
     ssl_active: bool (false)
+    /// Prints protocol debug information when true.
     + debug: bool (false)
+    /// Prints raw packet bytes when `debug` is true.
     + debug_bytes: bool (false)
+    /// Whether the connection has been closed.
     ~ closed: bool (false)
-    //
+
+    /// The server version string reported in the initial handshake greeting.
+    + get server_version: String {
+        return this.version_str
+    }
+
+    /// The server-assigned thread / connection id.
+    + get connection_id: uint {
+        return this.con_id
+    }
+
+    /// Warning count reported by the server on the most recent command or resultset.
+    + get warning_count: uint {
+        return this.warnings
+    }
+
+    /// Server status flags reported by the server on the most recent packet.
+    + get server_status: uint {
+        return this.status_flags
+    }
+
+    /// Returns whether the server reports an active transaction (`SERVER_STATUS_IN_TRANS`).
+    + get in_transaction: bool {
+        return (this.status_flags & SERVER_STATUS_IN_TRANS) > 0
+    }
+
+    /// Sets the socket read timeout in milliseconds (0 waits without limit).
+    + fn set_read_timeout(timeout_ms: uint) {
+        this.con.read_timeout_ms = timeout_ms
+    }
+
+    /// Sets the socket write timeout in milliseconds (0 waits without limit).
+    + fn set_write_timeout(timeout_ms: uint) {
+        this.con.write_timeout_ms = timeout_ms
+    }
+
+    /// Sets both socket read and write timeouts in milliseconds (0 waits without limit).
+    + fn set_timeouts(read_timeout_ms: uint, write_timeout_ms: uint) {
+        this.con.set_timeouts(read_timeout_ms, write_timeout_ms)
+    }
 
     fn init() !Error {
         this.handshake_init() !>
@@ -105,9 +193,14 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
         this.handshake_response() !>
         let count = 0
         while true {
-            if count++ > 10 : throw .error("Infinite loop bug", 0, "")
+            if count++ > 10 : throw .error("Infinite loop bug during authentication", 0, "")
             let r = this.reader
-            if r.read_byte() == 0 : break
+            if r.remaining().length == 0 : throw .handshake("Unexpected empty authentication response")
+            let header = r.read_byte()
+            if header == 0x00 {
+                this.parse_ok_tail(r) !>
+                break
+            }
             r.rewind(1)
             // Check error
             this.check_error() !>
@@ -125,14 +218,16 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
     }
 
     fn check_auth_method() !Error {
-        // println("method: " + this.auth_plugin)
-        if this.auth_plugin != "mysql_native_password"
-        && this.auth_plugin != "caching_sha2_password"
-        : throw .unsupported("Unsupported authentication method: %{ this.auth_plugin }")
+        let plugin = this.auth_plugin
+        if plugin != "mysql_native_password"
+        && plugin != "caching_sha2_password"
+        && plugin != "sha256_password"
+        : throw .unsupported("Unsupported authentication method: %{plugin}")
     }
 
     fn check_error() !Error {
         let r = this.reader
+        if r.remaining().length == 0 : return
         let header = r.read_byte()
         if header != 0xFF {
             r.rewind(1)
@@ -140,99 +235,225 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
         }
         // Disable fetch
         this.fetching = false
+        this.more_results = false
         this.stop_query()
 
         // Error code
-        let code = r.read_u16_le().to(uint)
+        let code = read_u16_le_checked(r) !>
 
         let sqlstate = ""
-        if this.caps & CAP.CLIENT_PROTOCOL_41 > 0 {
-            // sql_state_marker
-            r.read_byte()
-            sqlstate = r.read_string(5)
+        let proto41 = (this.caps & CAP.CLIENT_PROTOCOL_41) > 0
+            || (this.scaps & CAP.CLIENT_PROTOCOL_41) > 0
+            || (this.caps == 0 && this.scaps == 0)
+        if proto41 {
+            if r.remaining().length >= 6 && (r.source.get(r.pos) !? 0) == '#' {
+                // sql_state_marker ('#')
+                r.skip(1)
+                sqlstate = r.read_string(5)
+            }
         }
 
-        throw .error(r.read_remaining_string(), code, sqlstate)
+        throw .error(r.read_remaining_string(), code.to(uint), sqlstate)
+    }
+
+    fn next_seqid(seq: u8) u8 {
+        return ((seq.to(uint) + 1) & 0xFF).to(u8)
+    }
+
+    fn advance_and_compact_in() {
+        let buf = this.data_in
+        if this.packet_end > this.read_offset {
+            this.read_offset = this.packet_end
+        }
+        let off = this.read_offset
+        if off == 0 : return
+        if off >= buf.length {
+            buf.clear()
+            this.read_offset = 0
+            this.packet_end = 0
+            return
+        }
+        if off >= COMPACT_MIN_OFFSET && off >= buf.length / 2 {
+            buf.clear_until(off)
+            this.read_offset = 0
+            this.packet_end = 0
+        }
+    }
+
+    fn ensure_buffered(needed: uint) !Error {
+        let buf = this.data_in
+        while (buf.length - this.read_offset) < needed {
+            let unread = buf.length - this.read_offset
+            let missing = needed - unread
+            // Compact before growing if a large prefix has already been consumed
+            if this.read_offset >= COMPACT_MIN_OFFSET && (buf.size - buf.length) < missing {
+                buf.clear_until(this.read_offset)
+                this.read_offset = 0
+                this.packet_end = 0
+            }
+            let want = missing > RECV_CHUNK_SIZE ? missing : RECV_CHUNK_SIZE
+            buf.reserve(want)
+            let spare = buf.view_spare(want)
+            let count = this.con.read(spare) ! throw .error("Failed to read bytes from socket", 0, "")
+            if count == 0 : throw .error("MySQL server closed the connection", 0, "")
+            buf.skip(count)
+        }
     }
 
     fn recv() !Error {
         let start : uint = 0
         if this.debug : start = time.mono_us()
 
+        this.advance_and_compact_in()
+        this.ensure_buffered(4) !>
+
         let buf = this.data_in
-        // Drop the previous packet now that nothing reads from it anymore
-        if this.packet_end > 0 {
-            buf.clear_until(this.packet_end)
-            this.packet_end = 0
-        }
-        let recv_bytes : uint = buf.length
-        while recv_bytes < 4 {
-            recv_bytes += this.recv_into_buffer() !>
-        }
-        if recv_bytes < 4 : throw .error("Invalid MySQL server response (missing packet bytes)", 0, "")
-        //
-        // Packet header: 3 byte little-endian payload length + 1 byte sequence id
         let r = this.reader
-        r.reset()
-        r.source = buf
-        let payload_len : uint = r.read_little_endian(3)
-        this.seqid = r.read_byte() + 1
-        // Read more if needed
-        while recv_bytes < (payload_len + 4) {
-            recv_bytes += this.recv_into_buffer() !>
+        let off = this.read_offset
+
+        // Packet header: 3 byte little-endian payload length + 1 byte sequence id
+        let frame_len : uint = buf[off].to(uint)
+            | (buf[off + 1].to(uint) << 8)
+            | (buf[off + 2].to(uint) << 16)
+        let seq = buf[off + 3]
+        this.seqid = this.next_seqid(seq)
+
+        if frame_len > this.max_packet_size {
+            throw .error("MySQL packet size %{frame_len} exceeds max_packet_size %{this.max_packet_size}", 0, "")
         }
-        //
-        // Point the reader at the payload in place; the copy-free view stays valid until the next recv()
-        r.reset()
-        r.source = buf.view(4, payload_len)
-        this.packet_end = payload_len + 4
-        //
+
+        // Fast path: single-frame packet (< 16 MiB - 1), zero-copy view directly into `data_in`
+        if frame_len < MAX_MYSQL_FRAME {
+            this.ensure_buffered(4 + frame_len) !>
+            off = this.read_offset
+            r.reset()
+            r.source = buf.view(off + 4, frame_len)
+            this.packet_end = off + 4 + frame_len
+        } else {
+            // Multi-packet reassembly for payloads >= 0xFFFFFF bytes
+            let multi = this.multi_in
+            multi.clear()
+            let cur_len = frame_len
+            while true {
+                if cur_len > this.max_packet_size || multi.length > this.max_packet_size - cur_len {
+                    multi.clear()
+                    throw .error("MySQL multi-packet payload exceeds max_packet_size %{this.max_packet_size}", 0, "")
+                }
+                this.ensure_buffered(4 + cur_len) !>
+                off = this.read_offset
+                if cur_len > 0 {
+                    multi.write(buf.view(off + 4, cur_len))
+                }
+                this.read_offset = off + 4 + cur_len
+                this.packet_end = this.read_offset
+                if cur_len < MAX_MYSQL_FRAME : break
+
+                // Read continuation header
+                this.advance_and_compact_in()
+                this.ensure_buffered(4) !>
+                off = this.read_offset
+                cur_len = buf[off].to(uint)
+                    | (buf[off + 1].to(uint) << 8)
+                    | (buf[off + 2].to(uint) << 16)
+                let next_seq = buf[off + 3]
+                if next_seq != this.seqid {
+                    multi.clear()
+                    throw .error("MySQL multi-packet sequence mismatch", 0, "")
+                }
+                this.seqid = this.next_seqid(next_seq)
+            }
+            r.reset()
+            r.source = multi.view(0, multi.length)
+        }
+
         if this.debug {
-            println("RECV SEQ ID: " + (this.seqid - 1))
+            let prev_seq = ((this.seqid.to(uint) + 255) & 0xFF)
+            println("RECV SEQ ID: " + prev_seq)
             if this.debug_bytes : print_bytes(this.reader.source)
             println("Time needed to read: " + ((time.mono_us() - start) / 1000) + "ms")
             println("------")
         }
     }
 
-    fn recv_into_buffer() uint !Error {
-        let data = this.recv_scratch
-        let count = this.con.read(data) ! throw .error("Failed to read bytes from socket", 0, "")
-        if count == 0 : throw .error("MySQL server closed the connection", 0, "")
-        this.data_in.write(data.view(0, count))
-        return count
-    }
-
     fn send() !Error {
         let s = this.sender
-        let pb = this.packetbuf
-        let id = (this.seqid++)
-        pb.clear()
-        pb.write_little_endian(s.length, 3)
-        pb.write_byte(id)
-        pb.write(s)
-        s.clear() // Clear send data
-        //
-        let start : uint = 0
-        if this.debug {
-            start = time.mono_us()
-            println("SEND SEQ ID: " + id)
-            if this.debug_bytes : print_bytes(pb)
-        }
-        //
-        this.con.write(pb) ! throw .error("Failed to send bytes to server", 0, "")
-        //
-        if this.debug {
-            println("Time needed to send: " + ((time.mono_us() - start) / 1000) + "ms")
-            println("------")
+        defer s.clear()
+        this.send_payload(s.view(0, s.length)) !>
+    }
+
+    // Sends `payload` split across 0xFFFFFF-byte MySQL packet frames (with a trailing 0-byte
+    // frame if the payload length is an exact non-zero multiple of 0xFFFFFF).
+    fn send_payload(payload: local &[u8]) !Error {
+        let total = payload.length
+        let offset : uint = 0
+        let first = true
+        while first || offset < total {
+            first = false
+            let remaining = total - offset
+            let chunk_len = remaining > MAX_MYSQL_FRAME ? MAX_MYSQL_FRAME : remaining
+            let id = this.seqid
+            this.seqid = this.next_seqid(id)
+
+            let start : uint = 0
+            if this.debug {
+                start = time.mono_us()
+                println("SEND SEQ ID: " + id)
+            }
+
+            if chunk_len <= 65536 {
+                let pb = this.packetbuf
+                pb.clear()
+                pb.write_little_endian(chunk_len, 3)
+                pb.write_byte(id)
+                if chunk_len > 0 : pb.write(payload.view(offset, chunk_len))
+                if this.debug && this.debug_bytes : print_bytes(pb)
+                this.con.write(pb) ! throw .error("Failed to send bytes to server", 0, "")
+            } else {
+                let hdr : [u8 x 4] = {
+                    (chunk_len & 0xFF).to(u8),
+                    ((chunk_len >> 8) & 0xFF).to(u8),
+                    ((chunk_len >> 16) & 0xFF).to(u8),
+                    id
+                }
+                let parts : [local &[u8] x 2] = { &hdr, payload.view(offset, chunk_len) }
+                this.con.write_many(&parts) ! throw .error("Failed to send bytes to server", 0, "")
+            }
+
+            if this.debug {
+                println("Time needed to send: " + ((time.mono_us() - start) / 1000) + "ms")
+                println("------")
+            }
+
+            offset += chunk_len
+            // Exact multiple of 0xFFFFFF requires a final 0-byte continuation frame
+            if chunk_len == MAX_MYSQL_FRAME && offset == total {
+                let zero_id = this.seqid
+                this.seqid = this.next_seqid(zero_id)
+                let zero_hdr : [u8 x 4] = { 0, 0, 0, zero_id }
+                this.con.write(&zero_hdr) ! throw .error("Failed to send bytes to server", 0, "")
+            }
         }
     }
 
     fn get_caps() u64 {
-        let caps : u64 = CAP.CLIENT_MYSQL | CAP.CLIENT_PROTOCOL_41 | CAP.CLIENT_PLUGIN_AUTH | CAP.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CAP.CLIENT_DEPRECATE_EOF | CAP.CLIENT_MULTI_STATEMENTS
-        this.caps = caps
+        let desired : u64 = CAP.CLIENT_MYSQL
+            | CAP.CLIENT_LONG_FLAG
+            | CAP.CLIENT_PROTOCOL_41
+            | CAP.CLIENT_TRANSACTIONS
+            | CAP.CLIENT_SECURE_CONNECTION
+            | CAP.CLIENT_MULTI_RESULTS
+            | CAP.CLIENT_PS_MULTI_RESULTS
+            | CAP.CLIENT_PLUGIN_AUTH
+            | CAP.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+            | CAP.CLIENT_DEPRECATE_EOF
+        if this.opt_multi_statements : desired |= CAP.CLIENT_MULTI_STATEMENTS
+        if this.opt_found_rows : desired |= CAP.CLIENT_FOUND_ROWS
+
+        // Mask negotiated flags against server capabilities so proxies/older servers don't get unsupported flags
+        let caps : u64 = desired & this.scaps.to(u64)
         if isset(this.db) : caps |= CAP.CLIENT_CONNECT_WITH_DB
         if this.ssl_active : caps |= CAP.CLIENT_SSL
+        this.caps = caps.to(uint)
         return caps
     }
 
@@ -241,9 +462,20 @@ fn open_connection(sock: net.TcpConnection, host: String, user: String, password
         return this.ssl_active
     }
 
+    /// Closes the connection, sending a best-effort `COM_QUIT` first so the server does not
+    /// count clean disconnects as aborted clients.
     + fn close() {
         if this.closed : return
         this.closed = true
+        this.fetching = false
+        this.more_results = false
+        this.in_progress = false
+        if this.handshake_done {
+            this.seqid = 0
+            this.sender.clear()
+            this.sender.write_byte(COM_QUIT)
+            this.send() _
+        }
         this.con.close() ! {}
     }
 }

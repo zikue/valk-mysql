@@ -1,0 +1,292 @@
+use mysql
+use sql
+
+test "Text protocol numeric boundary and 251-byte string decoding" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS text_decode_test") ! { println(E.message) assert(false) return }
+    con.exec("CREATE TABLE text_decode_test (
+        n int,
+        f double,
+        s50 varchar(100),
+        s251 varchar(300),
+        dec_col decimal(12, 4)
+    )") ! { println(E.message) assert(false) return }
+
+    // 50-byte string has length prefix 50 == ASCII '2'; previously caused INT/FLOAT to eat into next column!
+    let s50 = "a".repeat(50)
+    // 251-byte string has lenenc 0xFC 0xFB 0x00; previously confused with 0xFB NULL marker!
+    let s251 = "b".repeat(251)
+    let stmt = con.prepare("INSERT INTO text_decode_test VALUES (:n, :f, :s50, :s251, :d)") ! { println(E.message) assert(false) return }
+    stmt.run(.{ "n" => 42, "f" => 3.5, "s50" => s50, "s251" => s251, "d" => "12345.6789" }) ! { println(E.message) assert(false) return }
+    stmt.close()
+
+    // Text protocol (no server-side statement)
+    con.query("SELECT n, s50, f, s50 AS s50b, s251, dec_col FROM text_decode_test") ! { println(E.message) assert(false) return }
+    let row = con.fetch_one() ! { println(E.message) assert(false) return }
+    assert(isset(row))
+    if isset(row) {
+        assert((row["n"] ?? mysql.Value.null()).to_int() == 42)
+        assert((row["s50"] ?? mysql.Value.null()).to_string() == s50)
+        assert((row["f"] ?? mysql.Value.null()).to_float() == 3.5)
+        assert((row["s50b"] ?? mysql.Value.null()).to_string() == s50)
+        let v251 = row["s251"] ?? mysql.Value.null()
+        assert(!v251.is_null())
+        assert(v251.to_string() == s251)
+        assert((row["dec_col"] ?? mysql.Value.null()).to_string() == "12345.6789")
+        assert((row["dec_col"] ?? mysql.Value.null()).to_float() == 12345.6789)
+    }
+
+    // Also verify exact 48..57 lengths followed by ASCII digits
+    con.query("SELECT 7 AS a, REPEAT('9', 48) AS b, 1.25 AS c, REPEAT('8', 46) AS d") ! { println(E.message) assert(false) return }
+    let r2 = con.fetch_one() ! { println(E.message) assert(false) return }
+    assert(isset(r2))
+    if isset(r2) {
+        assert((r2["a"] ?? mysql.Value.null()).to_int() == 7)
+        assert((r2["b"] ?? mysql.Value.null()).to_string().length == 48)
+        assert((r2["c"] ?? mysql.Value.null()).to_float() == 1.25)
+        assert((r2["d"] ?? mysql.Value.null()).to_string().length == 46)
+    }
+
+    con.exec("DROP TABLE text_decode_test") ! { assert(false) return }
+}
+
+test "Binary and text DATE, DATETIME, TIMESTAMP, and TIME decoding" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS temporal_test") ! { println(E.message) assert(false) return }
+    con.exec("CREATE TABLE temporal_test (
+        id int PRIMARY KEY,
+        d date,
+        dt datetime,
+        dt6 datetime(6),
+        ts timestamp NULL,
+        t time,
+        t6 time(6),
+        after_t varchar(20)
+    )") ! { println(E.message) assert(false) return }
+
+    // Row 1: zero time (len == 0 in binary protocol!), early year 0005, midnight datetime (len == 4!)
+    con.exec("INSERT INTO temporal_test VALUES
+        (1, '0005-02-03', '2024-01-02 00:00:00', '2024-01-02 03:04:05.006789', '2024-06-07 08:09:10', '00:00:00', '00:00:00.000000', 'ok1'),
+        (2, '2025-12-31', '2025-12-31 23:59:59', '2025-12-31 23:59:59.123456', NULL, '35:15:45', '-100:20:30.654321', 'ok2'),
+        (3, '1999-01-01', '1999-01-01 12:00:00', '1999-01-01 12:00:00.000000', '2020-02-29 00:00:00', '-01:02:03', '00:00:01.000005', 'ok3')
+    ") ! { println(E.message) assert(false) return }
+
+    // Binary protocol via prepared statement
+    let stmt = con.prepare("SELECT id, d, dt, dt6, ts, t, t6, after_t FROM temporal_test WHERE id >= :min ORDER BY id") ! { println(E.message) assert(false) return }
+    defer stmt.close()
+    stmt.query(.{ "min" => 1 }) ! { println(E.message) assert(false) return }
+    let rows = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(rows.length == 3)
+
+    let r1 = rows.get(0) ! { assert(false) return }
+    assert((r1["d"] ?? mysql.Value.null()).to_string() == "0005-02-03")
+    assert((r1["dt"] ?? mysql.Value.null()).to_string() == "2024-01-02 00:00:00")
+    assert((r1["dt6"] ?? mysql.Value.null()).to_string() == "2024-01-02 03:04:05.006789")
+    assert((r1["ts"] ?? mysql.Value.null()).to_string() == "2024-06-07 08:09:10")
+    assert((r1["t"] ?? mysql.Value.null()).to_string() == "00:00:00")
+    assert((r1["t6"] ?? mysql.Value.null()).to_string() == "00:00:00")
+    assert((r1["after_t"] ?? mysql.Value.null()).to_string() == "ok1")
+
+    let r2 = rows.get(1) ! { assert(false) return }
+    assert((r2["d"] ?? mysql.Value.null()).to_string() == "2025-12-31")
+    assert((r2["dt"] ?? mysql.Value.null()).to_string() == "2025-12-31 23:59:59")
+    assert((r2["dt6"] ?? mysql.Value.null()).to_string() == "2025-12-31 23:59:59.123456")
+    assert((r2["ts"] ?? mysql.Value.null()).is_null())
+    assert((r2["t"] ?? mysql.Value.null()).to_string() == "35:15:45")
+    assert((r2["t6"] ?? mysql.Value.null()).to_string() == "-100:20:30.654321")
+    assert((r2["after_t"] ?? mysql.Value.null()).to_string() == "ok2")
+
+    let r3 = rows.get(2) ! { assert(false) return }
+    assert((r3["t"] ?? mysql.Value.null()).to_string() == "-01:02:03")
+    assert((r3["t6"] ?? mysql.Value.null()).to_string() == "00:00:01.000005")
+    assert((r3["after_t"] ?? mysql.Value.null()).to_string() == "ok3")
+
+    // Verify RowView also decodes binary temporal columns identically
+    stmt.query(.{ "min" => 1 }) ! { println(E.message) assert(false) return }
+    let v1 = con.fetch_row_view() ! { println(E.message) assert(false) return }
+    assert(isset(v1))
+    if isset(v1) {
+        assert((v1.get_string(1) ! { assert(false) return }) == "0005-02-03")
+        assert((v1.get_string(2) ! { assert(false) return }) == "2024-01-02 00:00:00")
+        assert((v1.get_string(5) ! { assert(false) return }) == "00:00:00")
+        assert((v1.get_string(7) ! { assert(false) return }) == "ok1")
+    }
+    let v2 = con.fetch_row_view() ! { println(E.message) assert(false) return }
+    assert(isset(v2))
+    if isset(v2) {
+        assert((v2.get_string(5) ! { assert(false) return }) == "35:15:45")
+        assert((v2.get_string(6) ! { assert(false) return }) == "-100:20:30.654321")
+        assert((v2.get_string(7) ! { assert(false) return }) == "ok2")
+    }
+    con.exec("DROP TABLE temporal_test") ! { assert(false) return }
+}
+
+test "BIGINT UNSIGNED, BLOB/BINARY with NUL bytes, JSON, ENUM, SET, BIT, NULL" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS rich_types") ! { println(E.message) assert(false) return }
+    con.exec("CREATE TABLE rich_types (
+        id int PRIMARY KEY,
+        bigu bigint unsigned,
+        bin blob,
+        txt text,
+        j text,
+        e enum('red', 'green', 'blue'),
+        s set('a', 'b', 'c'),
+        b bit(8),
+        y year
+    )") ! { println(E.message) assert(false) return }
+
+    let raw_bytes : [u8 x 6] = { 0x00, 0x01, 0x7F, 0x80, 0x00, 0xFF }
+    let max_u64 : uint = 18446744073709551615
+    let big_u64 : uint = 10000000000000000000
+
+    let ins = con.prepare("INSERT INTO rich_types (id, bigu, bin, txt, j, e, s, b, y) VALUES (:id, :bigu, :bin, :txt, :j, :e, :s, :b, :y)") ! { println(E.message) assert(false) return }
+    defer ins.close()
+
+    ins.run(.{
+        "id" => 1
+        "bigu" => max_u64
+        "bin" => mysql.Value.bytes(&raw_bytes)
+        "txt" => "hello text"
+        "j" => "{\"k\":123}"
+        "e" => "green"
+        "s" => "a,c"
+        "b" => 0x5A
+        "y" => 2026
+    }) ! { println(E.message) assert(false) return }
+
+    ins.run(.{
+        "id" => 2
+        "bigu" => big_u64
+        "bin" => mysql.Value.bytes(&raw_bytes)
+        "txt" => "second"
+        "j" => "[1,2]"
+        "e" => "blue"
+        "s" => "b"
+        "b" => 0x0F
+        "y" => 1998
+    }) ! { println(E.message) assert(false) return }
+
+    // Binary protocol read
+    let sel = con.prepare("SELECT id, bigu, bin, txt, j, e, s, b, y, NULL AS nil_col FROM rich_types WHERE id >= :min ORDER BY id") ! { println(E.message) assert(false) return }
+    defer sel.close()
+    sel.query(.{ "min" => 1 }) ! { println(E.message) assert(false) return }
+    let brows = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(brows.length == 2)
+    let br1 = brows.get(0) ! { assert(false) return }
+    let bu1 = br1["bigu"] ?? mysql.Value.null()
+    assert(bu1.is_uint())
+    assert(bu1.to_uint() == max_u64)
+    assert(bu1.to_string() == "18446744073709551615")
+
+    let bbin = br1["bin"] ?? mysql.Value.null()
+    assert(bbin.is_bytes())
+    let got_bytes = bbin.to_bytes()
+    assert(got_bytes.length == 6)
+    assert((got_bytes.get(0) !? 1) == 0x00)
+    assert((got_bytes.get(1) !? 0) == 0x01)
+    assert((got_bytes.get(4) !? 1) == 0x00)
+    assert((got_bytes.get(5) !? 0) == 0xFF)
+
+    let btxt = br1["txt"] ?? mysql.Value.null()
+    assert(btxt.is_string())
+    assert(btxt.to_string() == "hello text")
+    assert((br1["e"] ?? mysql.Value.null()).to_string() == "green")
+    assert((br1["s"] ?? mysql.Value.null()).to_string() == "a,c")
+    assert((br1["b"] ?? mysql.Value.null()).is_bytes())
+    assert((br1["y"] ?? mysql.Value.null()).to_int() == 2026)
+    assert((br1["nil_col"] ?? mysql.Value.of_int(1)).is_null())
+
+    // Text protocol read
+    con.query("SELECT id, bigu, bin, txt, e, s, b, y, NULL AS nil_col FROM rich_types ORDER BY id") ! { println(E.message) assert(false) return }
+    let trows = con.fetch_all() ! { println(E.message) assert(false) return }
+    assert(trows.length == 2)
+    let tr1 = trows.get(0) ! { assert(false) return }
+    assert((tr1["bigu"] ?? mysql.Value.null()).is_uint())
+    assert((tr1["bigu"] ?? mysql.Value.null()).to_uint() == max_u64)
+    assert((tr1["bin"] ?? mysql.Value.null()).is_bytes())
+    assert((tr1["bin"] ?? mysql.Value.null()).to_bytes().length == 6)
+    assert((tr1["txt"] ?? mysql.Value.null()).is_string())
+    assert((tr1["nil_col"] ?? mysql.Value.of_int(1)).is_null())
+
+    let tr2 = trows.get(1) ! { assert(false) return }
+    assert((tr2["bigu"] ?? mysql.Value.null()).to_uint() == big_u64)
+
+    // Also test BLOB round-trip via valk-sql adapter
+    let db = mysql.database(con)
+    db.exec("UPDATE rich_types SET bin = :bin WHERE id = :id", .{
+        "bin" => sql.Value.of_blob_bytes(&raw_bytes)
+        "id" => 2
+    }) ! { println(E.message) assert(false) return }
+    let sql_row = db.one("SELECT bin, bigu FROM rich_types WHERE id = 2") ! { println(E.message) assert(false) return }
+    assert(isset(sql_row))
+    if isset(sql_row) {
+        let sb = sql_row.get("bin") !? sql.Value.null()
+        assert(sb.is_blob())
+        assert(sb.text.length == 6)
+        assert(sb.text[0] == 0x00 && sb.text[5] == 0xFF)
+        let sbig = sql_row.get("bigu") !? sql.Value.null()
+        assert(sbig.to_string() == "10000000000000000000")
+    }
+
+    con.exec("DROP TABLE rich_types") ! { assert(false) return }
+}
+
+test "Result set > 300 rows (seqid wraparound and O(N) receive buffer)" {
+    let con = connect() ! { println(E.message) assert(false) return }
+    defer con.close()
+
+    con.exec("DROP TABLE IF EXISTS many_rows") ! { assert(false) return }
+    con.exec("CREATE TABLE many_rows (id int PRIMARY KEY, payload varchar(100))") ! { assert(false) return }
+
+    let ins = con.prepare_positional("INSERT INTO many_rows (id, payload) VALUES (?, ?)") ! { println(E.message) assert(false) return }
+    defer ins.close()
+
+    con.begin() ! { assert(false) return }
+    let i : int = 1
+    while i <= 400 {
+        ins.bind_int(0, i) ! { assert(false) return }
+        ins.bind_string(1, "row-payload-number-" + i) ! { assert(false) return }
+        ins.run_bound() ! { println(E.message) assert(false) return }
+        i++
+    }
+    con.commit() ! { assert(false) return }
+
+    // Fetch > 256 rows via text protocol RowView
+    con.query("SELECT id, payload FROM many_rows ORDER BY id") ! { assert(false) return }
+    let count : int = 0
+    let sum : int = 0
+    while true {
+        let rv = con.fetch_row_view() ! { println(E.message) assert(false) return }
+        if !isset(rv) : break
+        count++
+        let id = rv.get_int(0) ! { assert(false) return }
+        assert(id == count)
+        sum += id
+    }
+    assert(count == 400)
+    assert(sum == 80200)
+
+    // Fetch > 256 rows via binary protocol RowView
+    let sel = con.prepare_positional("SELECT id, payload FROM many_rows WHERE id >= ? ORDER BY id") ! { assert(false) return }
+    defer sel.close()
+    sel.bind_int(0, 1) ! { assert(false) return }
+    sel.query_bound() ! { assert(false) return }
+    count = 0
+    while true {
+        let rv = con.fetch_row_view() ! { println(E.message) assert(false) return }
+        if !isset(rv) : break
+        count++
+        let id = rv.get_int(0) ! { assert(false) return }
+        assert(id == count)
+    }
+    assert(count == 400)
+
+    con.exec("DROP TABLE many_rows") ! { assert(false) return }
+}

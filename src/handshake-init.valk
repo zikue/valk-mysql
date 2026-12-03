@@ -3,73 +3,84 @@ extend Connection {
 
     fn handshake_init() !Error {
         this.recv() !>
+        // Server may immediately reject the connection with an ERR_Packet (0xFF, e.g. 1040 Too many connections)
+        this.check_error() !>
+
         let r = this.reader
-        //
-        let proto = r.read_byte() // Always 10
-        if proto != 10 : throw .unsupported("Unsupported protocol version")
-        //
-        let _ = r.read_cstring()
-        //
-        this.con_id = r.read_u32_le()
+        let proto = read_byte_checked(r) !> // Always 10
+        if proto != 10 : throw .unsupported("Unsupported protocol version: %{proto}")
+
+        this.version_str = r.read_cstring()
+        this.con_id = (read_u32_le_checked(r) !>).to(uint)
+
         // auth-plugin-data-part-1
-        let authp1 = r.read_string(8)
+        let authp1 = read_string_checked(r, 8) !>
         let authp2 = ""
         // filler
+        require_bytes(r, 1) !>
         r.skip(1)
         // capability_flags_1
-        let caps : uint = r.read_u16_le()
+        let caps : uint = (read_u16_le_checked(r) !>).to(uint)
         // character_set
+        require_bytes(r, 1) !>
         r.skip(1)
         // status_flags
-        r.skip(2)
+        this.status_flags = (read_u16_le_checked(r) !>).to(uint)
         // capability_flags_2
-        let caps2 : uint = r.read_u16_le()
+        let caps2 : uint = (read_u16_le_checked(r) !>).to(uint)
         caps = (caps2 << 16) | caps
-        //
+
         let auth_plugin_data_len : uint = 0
-        if caps & CAP.CLIENT_PLUGIN_AUTH > 0 {
+        if (caps & CAP.CLIENT_PLUGIN_AUTH) > 0 {
             // length of the combined auth_plugin_data (scramble), if auth_plugin_data_len is > 0
-            auth_plugin_data_len = r.read_byte()
+            auth_plugin_data_len = (read_byte_checked(r) !>).to(uint)
         } else {
-            // 0x00
+            require_bytes(r, 1) !>
             r.skip(1)
         }
         // reserved bytes
+        require_bytes(r, 6) !>
         r.skip(6)
-        if caps & CAP.CLIENT_MYSQL > 0 {
+        if (caps & CAP.CLIENT_MYSQL) > 0 {
             // MySQL - filler bytes
+            require_bytes(r, 4) !>
             r.skip(4)
         } else {
             // MariaDB - caps part 3
-            let caps3 : uint = r.read_u32_le()
+            let caps3 : uint = (read_u32_le_checked(r) !>).to(uint)
             caps = (caps3 << 32) | caps
         }
         // auth-plugin-data-part-2
-        if caps & CAP.CLIENT_SECURE_CONNECTION > 0 {
-            // Rest of the plugin provided data (scramble), $len=MAX(12, length of auth-plugin-data - 9)
-            let auth_p2_len : uint = auth_plugin_data_len - 9
-            if auth_p2_len < 12 || auth_plugin_data_len < 9 : auth_p2_len = 12
-            authp2 = r.read_string(auth_p2_len)
-            r.skip(1) // Reserved byte
+        if (caps & CAP.CLIENT_SECURE_CONNECTION) > 0 {
+            // Rest of the plugin provided data (scramble), len = MAX(12, auth_plugin_data_len - 9)
+            let auth_p2_len : uint = 12
+            if auth_plugin_data_len > 21 {
+                auth_p2_len = auth_plugin_data_len - 9
+            }
+            authp2 = read_string_checked(r, auth_p2_len) !>
+            if r.remaining().length > 0 : r.skip(1) // Trailing NUL byte
         }
-        //
-        if caps & CAP.CLIENT_PLUGIN_AUTH > 0 {
+
+        if (caps & CAP.CLIENT_PLUGIN_AUTH) > 0 {
             // name of the auth_method that the auth_plugin_data belongs to
-            let plugin_name : String = r.read_cstring()
+            let plugin_name = r.read_cstring()
+            if plugin_name.length == 0 && r.remaining().length > 0 {
+                plugin_name = r.read_remaining_string()
+            }
             this.auth_plugin = plugin_name
+        }
+        if this.auth_plugin.length == 0 {
+            this.auth_plugin = "mysql_native_password"
         }
 
         // Store capabilities
         this.scaps = caps
         this.salt = authp1 + authp2
 
-        //////////////////////////////////////////////////
-        //////////////////////////////////////////////////
-
-        // SSL
+        // TLS upgrade
         let mode = this.ssl.mode
         if !this.is_unix && mode != SslMode.disable {
-            if caps & CAP.CLIENT_SSL > 0 {
+            if (caps & CAP.CLIENT_SSL) > 0 {
                 this.enable_ssl() !>
             } else if mode == SslMode.require || mode == SslMode.verify_full {
                 throw .connect("The server does not offer TLS")

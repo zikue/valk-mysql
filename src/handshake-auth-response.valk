@@ -3,9 +3,12 @@ use valk.crypto
 
 extend Connection {
 
-    // Writes the auth response bytes for the current auth plugin into `to` (no allocations)
+    // Writes the auth response bytes for the current auth plugin into `to`.
     fn write_auth_response(to: ByteBuffer) {
         let method = this.auth_plugin
+        // Empty password always sends a 0-byte auth response
+        if this.password.length == 0 : return
+
         if method == "mysql_native_password" {
             let hash = crypto.Sha1{}
             let hash1: [u8 x 20] = @undefined
@@ -49,6 +52,15 @@ extend Connection {
             while i < 32 {
                 to.write_byte(hash1[i] ^ hash3[i])
                 i++
+            }
+            return
+        } else if method == "sha256_password" {
+            if this.ssl_active || this.is_unix {
+                to.write(this.password)
+                to.write_byte(0)
+            } else {
+                // Request server RSA public key
+                to.write_byte(0x01)
             }
             return
         }
